@@ -66,7 +66,7 @@ class KaggleAdapter:
         text = raw.strip()
         if not text:
             return []
-        # Kaggle CLI 2.2.6 may emit a header line such as "Next Page Token = ..." before JSON.
+        # Kaggle CLI 2.2.6 may emit "Next Page Token = ..." before OR after JSON.
         try:
             return json.loads(text)
         except json.JSONDecodeError:
@@ -74,7 +74,8 @@ class KaggleAdapter:
             if idx_candidates:
                 sliced = text[min(idx_candidates) :]
                 try:
-                    return json.loads(sliced)
+                    value, _ = json.JSONDecoder().raw_decode(sliced)
+                    return value
                 except json.JSONDecodeError as exc:
                     raise KaggleCliError(
                         f"Could not parse JSON from Kaggle CLI output for {args!r}: {exc}"
@@ -254,7 +255,9 @@ class KaggleAdapter:
 
     def topics(self, slug_or_url: str, *, page_size: int = 20) -> list[dict[str, Any]]:
         slug = normalize_slug(slug_or_url)
-        rows = self._run_json(["competitions", "topics", slug, "--page-size", str(page_size)])
+        rows = self._run_json(
+            ["competitions", "topics", "list", slug, "--page-size", str(page_size)]
+        )
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
     def submit(self, slug_or_url: str, file_path: Path, message: str) -> str:
