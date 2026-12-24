@@ -60,3 +60,18 @@ def test_load_repo_config() -> None:
     assert cfg.profiles.test.max_agent_invocations == 6
     assert cfg.submission.auto_submit is False
     assert cfg.hma.mode == "fixed_k"
+
+
+def test_load_config_resolves_relative_competitions_dir_from_config_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "project"
+    other_dir = tmp_path / "elsewhere"
+    cfg_dir.mkdir()
+    other_dir.mkdir()
+    cfg_path = cfg_dir / "config.toml"
+    cfg_path.write_text('[paths]\ncompetitions_dir = "competitions"\n', encoding="utf-8")
+
+    monkeypatch.chdir(other_dir)
+    cfg = load_config(cfg_path)
+    assert cfg.resolve_competitions_dir() == (cfg_dir / "competitions").resolve()

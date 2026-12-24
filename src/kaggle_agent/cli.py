@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import json
+import sys
+import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
+from kaggle_agent.adapters.colab import ColabAdapter
+from kaggle_agent.adapters.humanize import HumanizeAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.config import load_config, normalize_slug
 from kaggle_agent.evaluation.contract import (
     create_validation_contract,
     format_contract_summary,
     load_validation_contract,
+)
+from kaggle_agent.evaluation.gate import (
+    GateServer,
+    evaluate_script_via_gate_route,
+    find_free_port,
+    prepare_gate_paths,
 )
 from kaggle_agent.evaluation.metrics import TaskType
 from kaggle_agent.evaluation.runner import LocalEvaluator
@@ -164,9 +174,32 @@ def cmd_evaluate(
     params_json: Annotated[
         str | None, typer.Option("--params", help="Optional JSON object of experiment parameters.")
     ] = None,
+    backend: Annotated[
+        Literal["local", "colab"], typer.Option("--backend", help="Execution backend.")
+    ] = "local",
+    colab_session: Annotated[
+        str | None,
+        typer.Option("--colab-session", help="Existing Colab session name to reuse."),
+    ] = None,
+    gate_route: Annotated[
+        Path | None,
+        typer.Option("--gate-route", help="Optional path to .fixed-interrupt/route.json."),
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
-    """Run a local fold-by-fold evaluation and log results to MLflow."""
+    """Run a fold-by-fold evaluation (local, Colab, or via trusted gate) and log to MLflow."""
+    if gate_route is not None:
+        # Delegate execution to the trusted GateServer so the fenced agent never touches
+        # Colab credentials, MLflow DB, or trusted evaluation data directly.
+        cfg = load_config(config)
+        resp = evaluate_script_via_gate_route(
+            gate_route,
+            script,
+            timeout=cfg.execution.max_experiment_minutes * 60.0 + 120.0,
+        )
+        typer.echo(json.dumps(resp, ensure_ascii=False, indent=2))
+        return
+
     cfg = load_config(config)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     if not paths.validation_file.is_file():
@@ -181,12 +214,203 @@ def cmd_evaluate(
         typer.echo("Error: --params must be a JSON object.", err=True)
         raise typer.Exit(code=2)
 
+    colab_adapter: ColabAdapter | None = None
+    if backend == "colab":
+        if not colab_session:
+            typer.echo("Error: --colab-session is required when --backend colab.", err=True)
+            raise typer.Exit(code=2)
+        colab_adapter = ColabAdapter(
+            executable=cfg.compute.colab_executable,
+            auth=cfg.compute.colab_auth,
+            timeout_seconds=cfg.execution.max_experiment_minutes * 60.0,
+        )
+
     evaluator = LocalEvaluator(
         paths,
         timeout_seconds=cfg.execution.max_experiment_minutes * 60.0,
+        colab_adapter=colab_adapter,
+        colab_session=colab_session if backend == "colab" else None,
     )
-    result = evaluator.run_experiment(script, params=parsed_params, hypothesis=hypothesis)
+    result = evaluator.run_experiment(
+        script,
+        params=parsed_params,
+        hypothesis=hypothesis,
+        gate_route_path=gate_route,
+    )
     typer.echo(result.model_dump_json(indent=2))
+
+
+@app.command("colab-status")
+def cmd_colab_status(
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Show Google Colab compute unit balance and active sessions."""
+    cfg = load_config(config)
+    adapter = ColabAdapter(executable=cfg.compute.colab_executable, auth=cfg.compute.colab_auth)
+    usage = adapter.usage()
+    sessions = adapter.sessions()
+    typer.echo(
+        json.dumps(
+            {
+                "balance_cu": usage.balance_cu,
+                "usage_rate_per_hr": usage.usage_rate_per_hr,
+                "active_assignments": usage.active_assignments,
+                "active_sessions": sessions,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@app.command("explore")
+def cmd_explore(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    flame_chase_path: Annotated[
+        Path | None,
+        typer.Option("--flame-chase", help="Path to local humanfia/flame-chase checkout."),
+    ] = None,
+    profile: Annotated[
+        Literal["test", "prod"], typer.Option("--profile", help="Model budget profile.")
+    ] = "test",
+    compute: Annotated[
+        Literal["local", "cpu", "colab"],
+        typer.Option(
+            "--compute", help="Execution backend: local, cpu (Colab CPU), or colab (GPU)."
+        ),
+    ] = "cpu",
+    gpu: Annotated[
+        str | None, typer.Option("--gpu", help="Explicit Colab GPU (e.g. L4, T4).")
+    ] = None,
+    k: Annotated[
+        int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
+    ] = None,
+    duration_seconds: Annotated[
+        int, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
+    ] = 240,
+    review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 80,
+    review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
+    rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
+    task_prompt: Annotated[
+        str | None, typer.Option("--task", help="Override task prompt sent to HMA chasers.")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Run an HMA fixed-k exploration session reusing one Colab runtime and logging to MLflow."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if not paths.validation_file.is_file():
+        typer.echo(f"Validation contract missing for {paths.slug!r}.", err=True)
+        raise typer.Exit(code=1)
+
+    fc_path = flame_chase_path or cfg.hma.flame_chase_path
+    if fc_path is None:
+        typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
+        raise typer.Exit(code=2)
+
+    test_profile = cfg.profiles.test if profile == "test" else None
+    first_model = cfg.profiles.test.agy_model
+    second_model = cfg.profiles.test.agy_secondary_model
+    experiments_per_turn = k if k is not None else cfg.hma.experiments_per_turn
+
+    session_id = f"hma-{uuid.uuid4().hex[:8]}"
+    session_dir = paths.sessions / session_id
+    gate_dir = session_dir / "gate"
+    hma_run_dir = session_dir / "hma"
+    logs_dir = session_dir / "logs"
+
+    colab_adapter: ColabAdapter | None = None
+    owned_session: str | None = None
+    try:
+        if compute in {"cpu", "colab"}:
+            selected_gpu = "CPU" if compute == "cpu" else (gpu or cfg.compute.gpu)
+            colab_adapter = ColabAdapter(
+                executable=cfg.compute.colab_executable,
+                auth=cfg.compute.colab_auth,
+                timeout_seconds=cfg.execution.max_experiment_minutes * 60.0,
+            )
+            owned_session = f"ka-{paths.slug[:20]}-{session_id[-6:]}"
+            colab_adapter.provision(owned_session, gpu=selected_gpu, paths=paths)
+
+        port = find_free_port()
+        gate_paths = prepare_gate_paths(
+            paths,
+            gate_dir,
+            port=port,
+            backend="colab" if owned_session is not None else "local",
+            colab_session=owned_session,
+            colab_executable=cfg.compute.colab_executable,
+            colab_auth=cfg.compute.colab_auth,
+            max_experiment_minutes=cfg.execution.max_experiment_minutes,
+        )
+        ka_exe = Path(sys.executable).parent / "kaggle-agent"
+        ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
+        eval_cmd_parts = [
+            ka_cmd,
+            "evaluate",
+            paths.slug,
+            "--script",
+            "<YOUR_SCRIPT.py>",
+            "--gate-route",
+            ".fixed-interrupt/route.json",
+        ]
+        if config is not None:
+            eval_cmd_parts.extend(["--config", str(config.resolve())])
+        eval_cmd = " ".join(eval_cmd_parts)
+
+        default_prompt = (
+            f"Work on Kaggle competition '{paths.slug}'. "
+            "Read AGENTS.md, TASK.md, and inspect src/. "
+            "Create or modify a training script conforming to --fold-spec and evaluate it using:\n"
+            f"`{eval_cmd}`\n"
+            "This command runs CV, records the result in MLflow, and submits the validated OOF "
+            "to the blind evaluator gate. Only valid, non-duplicate experiments count."
+        )
+        prompt = (
+            task_prompt.replace("{eval_cmd}", eval_cmd) if task_prompt else default_prompt
+        )
+        adapter = HumanizeAdapter(flame_chase_path=fc_path, uvx_executable=cfg.hma.hmz_executable)
+        with GateServer(flame_chase_path=fc_path, gate_paths=gate_paths, port=port):
+            result = adapter.run_fixed_k(
+                workspace=paths.workspace,
+                task_prompt=prompt,
+                first_model=first_model,
+                second_model=second_model,
+                gate_config_file=gate_paths.gate_config_file,
+                run_dir=hma_run_dir,
+                logs_dir=logs_dir,
+                max_valid_submissions_per_session=experiments_per_turn,
+                active_time_limit_seconds=float(duration_seconds),
+                review_reserve_seconds=float(review_reserve_seconds),
+                review_turn_seconds=float(review_turn_seconds),
+                finalize_reserve_seconds=10.0,
+                cleanup_reserve_seconds=15.0,
+                rest_seconds=rest_seconds,
+                poll_seconds=0.5,
+                test_profile=test_profile,
+            )
+    finally:
+        if owned_session is not None and colab_adapter is not None and cfg.compute.stop_on_exit:
+            colab_adapter.stop(owned_session, paths=paths)
+
+    typer.echo(
+        json.dumps(
+            {
+                "session_id": session_id,
+                "colab_session": owned_session,
+                "exit_code": result.exit_code,
+                "status": result.status,
+                "accepted": result.accepted,
+                "turns": result.turns,
+                "selected_submission_id": result.selected_submission_id,
+                "models_seen": result.models_seen,
+                "sessions_seen": result.sessions_seen,
+                "turn_rows": result.turn_rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 @app.command("status")

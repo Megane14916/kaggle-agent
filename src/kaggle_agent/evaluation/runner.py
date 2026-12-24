@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
+from kaggle_agent.adapters.colab import ColabAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.evaluation.contract import (
     PredictionValidationError,
@@ -23,6 +24,7 @@ from kaggle_agent.evaluation.contract import (
     validate_prediction_df,
     verify_contract_integrity,
 )
+from kaggle_agent.evaluation.gate import submit_to_gate_route
 from kaggle_agent.evaluation.metrics import get_metric, is_better_score
 from kaggle_agent.state import (
     CompetitionPaths,
@@ -49,6 +51,9 @@ class EvaluationResult(BaseModel):
     git_commit: str | None = None
     duration_seconds: float
     artifact_manifest: str
+    backend: str = "local"
+    colab_session: str | None = None
+    gate_submission_id: str | None = None
 
 
 class ExperimentExecutionError(RuntimeError):
@@ -71,7 +76,7 @@ def _workspace_git_commit(workspace: Path) -> str | None:
 
 
 class LocalEvaluator:
-    """Runs a training script per fold in isolated temp dirs and scores with trusted metrics."""
+    """Runs a script per fold (local or reused Colab VM) and scores with trusted metrics."""
 
     def __init__(
         self,
@@ -79,10 +84,16 @@ class LocalEvaluator:
         *,
         python_executable: str | None = None,
         timeout_seconds: float = 1200.0,
+        colab_adapter: ColabAdapter | None = None,
+        colab_session: str | None = None,
     ) -> None:
         self.paths = paths
         self.python_executable = python_executable or sys.executable
         self.timeout_seconds = timeout_seconds
+        if (colab_adapter is None) != (colab_session is None):
+            raise ValueError("colab_adapter and colab_session must be provided together.")
+        self.colab_adapter = colab_adapter
+        self.colab_session = colab_session
 
     def run_experiment(
         self,
@@ -91,6 +102,7 @@ class LocalEvaluator:
         params: dict[str, Any] | None = None,
         tags: dict[str, str] | None = None,
         hypothesis: str | None = None,
+        gate_route_path: Path | None = None,
     ) -> EvaluationResult:
         resolved_script = script_path.resolve()
         if not resolved_script.is_file():
@@ -107,6 +119,7 @@ class LocalEvaluator:
                 params=params or {},
                 tags=tags or {},
                 hypothesis=hypothesis,
+                gate_route_path=gate_route_path,
             )
 
     def _execute_locked(
@@ -118,8 +131,10 @@ class LocalEvaluator:
         params: dict[str, Any],
         tags: dict[str, str],
         hypothesis: str | None,
+        gate_route_path: Path | None,
     ) -> EvaluationResult:
         metric_spec = get_metric(contract.metric)
+        backend_name = "colab" if self.colab_adapter is not None else "local"
         git_commit = _workspace_git_commit(self.paths.workspace)
         script_sha = sha256_file(script_path)
         exp_dir = self.paths.sessions / "evaluations" / exp_id
@@ -134,6 +149,8 @@ class LocalEvaluator:
                 "script": str(script_path),
                 "script_sha256": script_sha,
                 "validation_version": contract.version,
+                "backend": backend_name,
+                "colab_session": self.colab_session,
                 "hypothesis": hypothesis,
             },
         )
@@ -157,6 +174,35 @@ class LocalEvaluator:
             test_path = self.paths.data / contract.test_file if contract.test_file else None
             test_df = pd.read_csv(test_path) if (test_path and test_path.is_file()) else None
 
+            remote_train_csv = ""
+            remote_folds_parquet = ""
+            remote_test_csv: str | None = None
+            if self.colab_adapter is not None and self.colab_session is not None:
+                remote_data_dir = f"/content/kaggle_agent/{self.paths.slug}/data"
+                remote_train_csv = f"{remote_data_dir}/{contract.train_file}"
+                remote_folds_parquet = f"{remote_data_dir}/{contract.folds_manifest}"
+                files_to_sync = [
+                    (self.paths.data / contract.train_file, remote_train_csv),
+                    (self.paths.trusted / contract.folds_manifest, remote_folds_parquet),
+                ]
+                if test_path is not None and test_path.is_file() and contract.test_file:
+                    remote_test_csv = f"{remote_data_dir}/{contract.test_file}"
+                    files_to_sync.append((test_path, remote_test_csv))
+                # Combined key ensures contract/fold changes invalidate the cached VM copy.
+                sync_key = f"{contract.data_sha256}:{contract.folds_sha256}"
+                uploaded = self.colab_adapter.ensure_data_synced(
+                    self.colab_session,
+                    self.paths,
+                    sync_key,
+                    files_to_sync,
+                )
+                record_event(
+                    self.paths,
+                    "colab.data_synced",
+                    experiment_id=exp_id,
+                    details={"session": self.colab_session, "uploaded": uploaded},
+                )
+
             fold_col = folds_df["fold"].to_numpy()
             oof_preds = np.full(len(train_df), np.nan, dtype=np.float64)
             fold_scores: list[float] = []
@@ -170,20 +216,10 @@ class LocalEvaluator:
 
                 with tempfile.TemporaryDirectory(prefix=f"{exp_id}-f{fold_idx}-") as tmp_dir_str:
                     fold_dir = Path(tmp_dir_str)
-                    fold_train_path = fold_dir / "train.csv"
-                    fold_valid_path = fold_dir / "valid_features.csv"
-                    fold_test_path = fold_dir / "test.csv"
                     pred_out_path = fold_dir / "valid_preds.csv"
                     test_pred_out_path = fold_dir / "test_preds.csv"
-                    model_dir = fold_dir / "model"
-                    model_dir.mkdir()
 
-                    train_df.loc[train_mask].to_csv(fold_train_path, index=False)
-                    # Never expose the target column in the validation features file.
-                    valid_features = train_df.loc[valid_mask].drop(columns=[contract.target])
-                    valid_features.to_csv(fold_valid_path, index=False)
-
-                    spec_payload: dict[str, Any] = {
+                    spec_template: dict[str, Any] = {
                         "experiment_id": exp_id,
                         "fold": fold_idx,
                         "n_splits": contract.n_splits,
@@ -194,41 +230,74 @@ class LocalEvaluator:
                         "direction": contract.direction,
                         "seed": contract.seed,
                         "prediction_column": contract.prediction_column,
-                        "train_path": str(fold_train_path),
-                        "valid_features_path": str(fold_valid_path),
-                        "prediction_output_path": str(pred_out_path),
-                        "model_artifact_dir": str(model_dir),
                         "params": params,
                     }
-                    if test_df is not None:
-                        test_df.to_csv(fold_test_path, index=False)
-                        spec_payload["test_path"] = str(fold_test_path)
-                        spec_payload["test_prediction_output_path"] = str(test_pred_out_path)
-                    else:
-                        spec_payload["test_path"] = None
-                        spec_payload["test_prediction_output_path"] = None
 
-                    fold_spec_path = fold_dir / "fold_spec.json"
-                    atomic_write_json(fold_spec_path, spec_payload)
-
-                    proc = subprocess.run(
-                        [
-                            self.python_executable,
-                            str(script_path),
-                            "--fold-spec",
-                            str(fold_spec_path),
-                        ],
-                        cwd=fold_dir,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=self.timeout_seconds,
-                    )
-                    if proc.returncode != 0:
-                        raise ExperimentExecutionError(
-                            f"Fold {fold_idx} script exited with {proc.returncode}: "
-                            f"{(proc.stderr or proc.stdout).strip()[:2000]}"
+                    if self.colab_adapter is not None and self.colab_session is not None:
+                        self.colab_adapter.execute_remote_fold(
+                            self.colab_session,
+                            slug=self.paths.slug,
+                            exp_id=exp_id,
+                            fold_idx=fold_idx,
+                            script_path=script_path,
+                            remote_train_csv=remote_train_csv,
+                            remote_folds_parquet=remote_folds_parquet,
+                            remote_test_csv=remote_test_csv,
+                            spec_template=spec_template,
+                            local_valid_pred_out=pred_out_path,
+                            local_test_pred_out=(
+                                test_pred_out_path if test_df is not None else None
+                            ),
+                            timeout_seconds=self.timeout_seconds,
                         )
+                    else:
+                        fold_train_path = fold_dir / "train.csv"
+                        fold_valid_path = fold_dir / "valid_features.csv"
+                        fold_test_path = fold_dir / "test.csv"
+                        model_dir = fold_dir / "model"
+                        model_dir.mkdir()
+
+                        train_df.loc[train_mask].to_csv(fold_train_path, index=False)
+                        # Never expose the target column in the validation features file.
+                        valid_features = train_df.loc[valid_mask].drop(columns=[contract.target])
+                        valid_features.to_csv(fold_valid_path, index=False)
+
+                        spec_payload = {
+                            **spec_template,
+                            "train_path": str(fold_train_path),
+                            "valid_features_path": str(fold_valid_path),
+                            "prediction_output_path": str(pred_out_path),
+                            "model_artifact_dir": str(model_dir),
+                        }
+                        if test_df is not None:
+                            test_df.to_csv(fold_test_path, index=False)
+                            spec_payload["test_path"] = str(fold_test_path)
+                            spec_payload["test_prediction_output_path"] = str(test_pred_out_path)
+                        else:
+                            spec_payload["test_path"] = None
+                            spec_payload["test_prediction_output_path"] = None
+
+                        fold_spec_path = fold_dir / "fold_spec.json"
+                        atomic_write_json(fold_spec_path, spec_payload)
+
+                        proc = subprocess.run(
+                            [
+                                self.python_executable,
+                                str(script_path),
+                                "--fold-spec",
+                                str(fold_spec_path),
+                            ],
+                            cwd=fold_dir,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout_seconds,
+                        )
+                        if proc.returncode != 0:
+                            raise ExperimentExecutionError(
+                                f"Fold {fold_idx} script exited with {proc.returncode}: "
+                                f"{(proc.stderr or proc.stdout).strip()[:2000]}"
+                            )
                     if not pred_out_path.is_file():
                         raise PredictionValidationError(
                             f"Fold {fold_idx}: script did not write {pred_out_path.name}."
@@ -322,11 +391,14 @@ class LocalEvaluator:
             )
 
             tracker = MLflowTracker(self.paths)
-            run_tags = {**tags}
+            run_tags = {**tags, "kaggle_agent.backend": backend_name}
+            if self.colab_session:
+                run_tags["kaggle_agent.colab_session"] = self.colab_session
             if hypothesis:
                 run_tags["kaggle_agent.hypothesis"] = hypothesis[:250]
             run_params = {
                 **params,
+                "backend": backend_name,
                 "script_name": script_path.name,
                 "script_sha256": script_sha,
                 "n_splits": contract.n_splits,
@@ -363,8 +435,23 @@ class LocalEvaluator:
                     "mlflow_run_id": mlflow_run_id,
                     "artifact_manifest": str(manifest_path),
                     "duration_seconds": duration_seconds,
+                    "backend": backend_name,
+                    "colab_session": self.colab_session,
                 },
             )
+
+            # Notify the HMA fixed-k admission gate ONLY after full validation and MLflow commit.
+            gate_submission_id: str | None = None
+            if gate_route_path is not None:
+                gate_resp = submit_to_gate_route(gate_route_path, oof_path)
+                sid = gate_resp.get("submission_id")
+                gate_submission_id = str(sid) if sid is not None else None
+                record_event(
+                    self.paths,
+                    "gate.accepted",
+                    experiment_id=exp_id,
+                    details={"submission_id": gate_submission_id},
+                )
 
             return EvaluationResult(
                 experiment_id=exp_id,
@@ -378,6 +465,9 @@ class LocalEvaluator:
                 git_commit=git_commit,
                 duration_seconds=duration_seconds,
                 artifact_manifest=str(manifest_path),
+                backend=backend_name,
+                colab_session=self.colab_session,
+                gate_submission_id=gate_submission_id,
             )
         except subprocess.TimeoutExpired as exc:
             record_event(

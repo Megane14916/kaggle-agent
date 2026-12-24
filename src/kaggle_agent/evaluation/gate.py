@@ -1,0 +1,546 @@
+"""Trusted admission gate compatible with `humanfia/flame-chase` `_fixed_interrupt.evaluator`.
+
+All gate control files (control key, turn journal, ledger, candidates) must live
+outside the AI workspace directory.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import pandas as pd
+
+from kaggle_agent.evaluation.contract import (
+    ValidationContract,
+    load_validation_contract,
+    validate_prediction_df,
+)
+from kaggle_agent.evaluation.metrics import get_metric
+from kaggle_agent.state import CompetitionPaths, atomic_write_json
+
+
+class GateError(RuntimeError):
+    """Raised when the admission gate server fails or rejects a request."""
+
+
+def find_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _read_ledger(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+
+
+@dataclass(frozen=True)
+class GatePaths:
+    root: Path
+
+    @property
+    def control_key_file(self) -> Path:
+        return self.root / "control.key"
+
+    @property
+    def turns_file(self) -> Path:
+        return self.root / "turns.json"
+
+    @property
+    def gate_config_file(self) -> Path:
+        return self.root / "gate.json"
+
+    @property
+    def eval_config_file(self) -> Path:
+        return self.root / "eval_config.json"
+
+    @property
+    def ledger_file(self) -> Path:
+        return self.root / "mle-submissions.jsonl"
+
+    @property
+    def scores_file(self) -> Path:
+        return self.root / "scores.jsonl"
+
+    @property
+    def candidates_dir(self) -> Path:
+        return self.root / "mle-candidates"
+
+    @property
+    def log_file(self) -> Path:
+        return self.root / "evaluator.log"
+
+
+def prepare_gate_paths(
+    competition_paths: CompetitionPaths,
+    gate_dir: Path,
+    *,
+    port: int,
+    host: str = "127.0.0.1",
+    backend: str = "local",
+    colab_session: str | None = None,
+    colab_executable: str = "colab",
+    colab_auth: str = "adc",
+    max_experiment_minutes: int = 20,
+) -> GatePaths:
+    """Create isolated gate control directory strictly outside the AI workspace."""
+    resolved_gate = gate_dir.resolve()
+    resolved_workspace = competition_paths.workspace.resolve()
+    if resolved_gate.is_relative_to(resolved_workspace):
+        raise ValueError(
+            f"Gate directory {resolved_gate} must be outside workspace {resolved_workspace}."
+        )
+    if resolved_gate.exists():
+        shutil.rmtree(resolved_gate)
+    resolved_gate.mkdir(parents=True, exist_ok=True)
+    gp = GatePaths(root=resolved_gate)
+    gp.candidates_dir.mkdir(parents=True, exist_ok=True)
+
+    key = secrets.token_urlsafe(32)
+    gp.control_key_file.write_text(key, encoding="utf-8")
+    os.chmod(gp.control_key_file, 0o600)
+
+    url = f"http://{host}:{port}"
+    atomic_write_json(
+        gp.gate_config_file,
+        {
+            "url": url,
+            "control_key_file": str(gp.control_key_file),
+            "ledger_file": str(gp.ledger_file),
+            "candidates_dir": str(gp.candidates_dir),
+        },
+    )
+    atomic_write_json(
+        gp.eval_config_file,
+        {
+            "competition_root": str(competition_paths.root.resolve()),
+            "ledger_file": str(gp.ledger_file),
+            "scores_file": str(gp.scores_file),
+            "candidates_dir": str(gp.candidates_dir),
+            "feedback_mode": "blind",
+            "submission_limit": None,
+            "backend": backend,
+            "colab_session": colab_session,
+            "colab_executable": colab_executable,
+            "colab_auth": colab_auth,
+            "timeout_seconds": float(max_experiment_minutes * 60),
+        },
+    )
+    return gp
+
+
+class KaggleGateState:
+    """Base state implementation wrapped by `flame-chase` `_fixed_interrupt.evaluator`.
+
+    IMPORTANT: `self.lock` MUST be a `threading.RLock()` because `evaluator.py` acquires
+    `self.lock` around `submit()` and `validate()`, and `submit()` calls `self._score()`
+    which calls `self.validate()`.
+    """
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
+        self.lock = threading.RLock()
+        self.comp_paths = CompetitionPaths(root=Path(config["competition_root"]))
+        self.contract: ValidationContract = load_validation_contract(self.comp_paths)
+        self.train_df = pd.read_csv(self.comp_paths.data / self.contract.train_file)
+        self.expected_ids = self.train_df[self.contract.id_columns]
+        self.y_true = self.train_df[self.contract.target].to_numpy(dtype=float)
+        self.metric_spec = get_metric(self.contract.metric)
+        self.ledger_file = Path(config["ledger_file"])
+        self.scores_file = Path(config["scores_file"])
+        self.candidates_dir = Path(config["candidates_dir"])
+        self.records: list[dict[str, Any]] = _read_ledger(self.ledger_file)
+        self._hashes: set[str] = {str(r["artifact_sha256"]) for r in self.records}
+
+    def validate(self, artifact: Path) -> dict[str, Any]:
+        try:
+            pred_df = pd.read_csv(artifact)
+            validate_prediction_df(
+                pred_df,
+                self.expected_ids,
+                self.contract,
+                label="gate candidate OOF",
+            )
+        except Exception as exc:
+            return {"valid": False, "error": str(exc)}
+        return {"valid": True, "rows": len(pred_df)}
+
+    def _score(self, artifact: Path) -> dict[str, Any]:
+        check = self.validate(artifact)
+        if not check["valid"]:
+            return check
+        pred_df = pd.read_csv(artifact)
+        values = validate_prediction_df(
+            pred_df,
+            self.expected_ids,
+            self.contract,
+            label="gate candidate OOF",
+        )
+        score = float(self.metric_spec.fn(self.y_true, values))
+        return {"valid": True, "raw_score": score}
+
+    def _record(self, result: dict[str, Any], artifact_hash: str) -> dict[str, Any]:
+        seq = len(self.records) + 1
+        return {
+            "submission_id": f"sub-{seq:05d}",
+            "sequence": seq,
+            "artifact_sha256": artifact_hash,
+            "raw_score": float(result["raw_score"]),
+            "metric": self.contract.metric,
+            "direction": self.contract.direction,
+            "timestamp": time.time(),
+        }
+
+    def _append(self, record: dict[str, Any]) -> None:
+        self.records.append(record)
+        self._hashes.add(str(record["artifact_sha256"]))
+        self.ledger_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.ledger_file.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+            handle.flush()
+
+    def _append_flowbench_score(self, record: dict[str, Any]) -> None:
+        self.scores_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.scores_file.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "submission_id": record["submission_id"],
+                        "metric": record["metric"],
+                        "score": record["raw_score"],
+                        "artifact_sha256": record["artifact_sha256"],
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            handle.flush()
+
+    def public_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        # Blind feedback: never expose the score to the agent plane.
+        return {
+            "submission_id": record["submission_id"],
+            "sequence": record["sequence"],
+            "status": "accepted",
+        }
+
+    def submit(self, artifact: Path, artifact_hash: str) -> dict[str, Any]:
+        if artifact_hash in self._hashes:
+            raise ValueError("duplicate artifact")
+        result = self._score(artifact)
+        if not result["valid"]:
+            raise ValueError(str(result.get("error", "invalid artifact")))
+        self.candidates_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(artifact, self.candidates_dir / f"{artifact_hash}.csv")
+        record = self._record(result, artifact_hash)
+        self._append(record)
+        self._append_flowbench_score(record)
+        return self.public_record(record)
+
+    def evaluate_and_submit(self, script_path: Path, *, script_name: str = "train.py") -> dict:
+        """Run evaluation on the trusted host (Local or reused Colab VM), log MLflow, submit OOF."""
+        from kaggle_agent.adapters.colab import ColabAdapter
+        from kaggle_agent.evaluation.contract import sha256_file
+        from kaggle_agent.evaluation.runner import LocalEvaluator
+        from kaggle_agent.state import record_event
+
+        # Enforce duplicate-hash/turn-cap checks before spending compute?
+        # Turn cap is checked by authorize() on submit; pre-check active turn status safely.
+        status = self.turn_status()  # type: ignore[attr-defined]
+        if status.get("closed") or status.get("exhausted"):
+            raise OverflowError("turn closed or submission limit reached")
+
+        backend = self.config.get("backend", "local")
+        colab_session = self.config.get("colab_session")
+        colab_adapter = None
+        if backend == "colab" and colab_session:
+            colab_adapter = ColabAdapter(
+                executable=self.config.get("colab_executable", "colab"),
+                auth=self.config.get("colab_auth", "adc"),
+                timeout_seconds=float(self.config.get("timeout_seconds", 1200.0)),
+            )
+
+        evaluator = LocalEvaluator(
+            self.comp_paths,
+            timeout_seconds=float(self.config.get("timeout_seconds", 1200.0)),
+            colab_adapter=colab_adapter,
+            colab_session=colab_session if colab_adapter is not None else None,
+        )
+        # Execute outside self.lock so /turn/status polling stays non-blocking.
+        eval_result = evaluator.run_experiment(
+            script_path,
+            hypothesis=f"gate-submitted:{script_name}",
+        )
+        oof_path = self.comp_paths.sessions / "evaluations" / eval_result.experiment_id / "oof.csv"
+        oof_hash = sha256_file(oof_path)
+        with self.lock:
+            pub = self.submit(oof_path, oof_hash)
+        record_event(
+            self.comp_paths,
+            "gate.accepted",
+            experiment_id=eval_result.experiment_id,
+            details={"submission_id": pub.get("submission_id")},
+        )
+        return {
+            **pub,
+            "experiment_id": eval_result.experiment_id,
+            "backend": eval_result.backend,
+            "colab_session": eval_result.colab_session,
+        }
+
+
+def create_base_module_file(eval_config_file: Path, dest_file: Path) -> Path:
+    """Write a minimal Python module loaded via `--base` by `_fixed_interrupt.evaluator`."""
+    content = f'''"""Generated base module for flame-chase _fixed_interrupt.evaluator."""
+import hashlib
+import json
+import tempfile
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+from kaggle_agent.evaluation.gate import KaggleGateState as State
+
+_CONFIG = json.loads(Path({str(eval_config_file.resolve())!r}).read_text(encoding="utf-8"))
+_CANDIDATES_DIR = Path(_CONFIG["candidates_dir"])
+_STATE = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print(f"[gate] {{fmt % args}}", flush=True)
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(int(code))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            self._send(HTTPStatus.OK, {{"ok": True}})
+            return
+        self._send(HTTPStatus.NOT_FOUND, {{"error": "not_found"}})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 100 * 1024 * 1024:
+            self._send(HTTPStatus.BAD_REQUEST, {{"error": "invalid_content_length"}})
+            return
+        data = self.rfile.read(length)
+        suffix = ".py" if self.path == "/evaluate" else ".csv"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+            tf.write(data)
+            tmp = Path(tf.name)
+        try:
+            if self.path == "/validate":
+                res = _STATE.validate(tmp)
+                code = HTTPStatus.OK if res["valid"] else HTTPStatus.BAD_REQUEST
+                self._send(code, res)
+            elif self.path == "/submit":
+                digest = hashlib.sha256(data).hexdigest()
+                res = _STATE.submit(tmp, digest)
+                self._send(HTTPStatus.OK, res)
+            elif self.path == "/evaluate":
+                script_name = self.headers.get("X-Script-Name", "train.py")
+                res = _STATE.evaluate_and_submit(tmp, script_name=script_name)
+                self._send(HTTPStatus.OK, res)
+            else:
+                self._send(HTTPStatus.NOT_FOUND, {{"error": "not_found"}})
+        except (ValueError, OverflowError) as exc:
+            self._send(HTTPStatus.CONFLICT, {{"error": str(exc)}})
+        except Exception as exc:
+            self._send(HTTPStatus.INTERNAL_SERVER_ERROR, {{"error": str(exc)[:1000]}})
+        finally:
+            tmp.unlink(missing_ok=True)
+'''
+    dest_file.write_text(content, encoding="utf-8")
+    return dest_file
+
+
+class GateServer:
+    """Context manager running `flame-chase`'s `_fixed_interrupt.evaluator` on localhost."""
+
+    def __init__(
+        self,
+        *,
+        flame_chase_path: Path,
+        gate_paths: GatePaths,
+        host: str = "127.0.0.1",
+        port: int,
+        python_executable: str | None = None,
+    ) -> None:
+        self.flame_chase_path = flame_chase_path.resolve()
+        self.gate_paths = gate_paths
+        self.host = host
+        self.port = port
+        self.python_executable = python_executable or sys.executable
+        self._proc: subprocess.Popen[str] | None = None
+        self._log_handle: Any = None
+        self._base_module_path = gate_paths.root / "gate_base.py"
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def __enter__(self) -> GateServer:
+        if not (self.flame_chase_path / "_fixed_interrupt" / "evaluator.py").is_file():
+            raise FileNotFoundError(
+                f"flame-chase _fixed_interrupt/evaluator.py not found under {self.flame_chase_path}"
+            )
+        create_base_module_file(self.gate_paths.eval_config_file, self._base_module_path)
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{self.flame_chase_path}{os.pathsep}{existing_pp}"
+            if existing_pp
+            else str(self.flame_chase_path)
+        )
+        self._log_handle = self.gate_paths.log_file.open("w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            [
+                self.python_executable,
+                "-m",
+                "_fixed_interrupt.evaluator",
+                "--base",
+                str(self._base_module_path),
+                "--control",
+                str(self.gate_paths.turns_file),
+                "--key-file",
+                str(self.gate_paths.control_key_file),
+                "--host",
+                self.host,
+                "--port",
+                str(self.port),
+            ],
+            env=env,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self._wait_ready()
+        return self
+
+    def _wait_ready(self, timeout_seconds: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                log_text = self.gate_paths.log_file.read_text(encoding="utf-8", errors="replace")
+                raise GateError(
+                    f"Gate server exited prematurely (rc={self._proc.returncode}): "
+                    f"{log_text[-1000:]}"
+                )
+            try:
+                with urllib.request.urlopen(f"{self.url}/healthz", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except OSError:
+                time.sleep(0.15)
+        raise GateError(f"Gate server did not become ready within {timeout_seconds}s.")
+
+    def control_call(self, operation: str, payload: dict[str, Any], timeout: float = 5.0) -> dict:
+        key = self.gate_paths.control_key_file.read_text(encoding="utf-8").strip()
+        req = urllib.request.Request(
+            f"{self.url}/turn/{operation}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Control-Key": key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def __exit__(self, *_: object) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=5.0)
+            self._proc = None
+        if self._log_handle is not None:
+            self._log_handle.close()
+            self._log_handle = None
+
+
+def submit_to_gate_route(route_file: Path, artifact_path: Path, timeout: float = 60.0) -> dict:
+    """Submit a validated prediction CSV to the active gate turn using `route.json`."""
+    return _post_file_to_gate_route(
+        route_file=route_file,
+        endpoint="/submit",
+        file_path=artifact_path,
+        content_type="text/csv",
+        timeout=timeout,
+    )
+
+
+def evaluate_script_via_gate_route(
+    route_file: Path, script_path: Path, timeout: float = 1200.0
+) -> dict:
+    """Send a training script to the trusted gate's `/evaluate` endpoint using `route.json`."""
+    return _post_file_to_gate_route(
+        route_file=route_file,
+        endpoint="/evaluate",
+        file_path=script_path,
+        content_type="text/x-python",
+        extra_headers={"X-Script-Name": script_path.name},
+        timeout=timeout,
+    )
+
+
+def _post_file_to_gate_route(
+    *,
+    route_file: Path,
+    endpoint: str,
+    file_path: Path,
+    content_type: str,
+    extra_headers: dict[str, str] | None = None,
+    timeout: float,
+) -> dict:
+    if not route_file.is_file():
+        raise FileNotFoundError(f"Gate route file not found: {route_file}")
+    if file_path.is_symlink() or not file_path.is_file():
+        raise ValueError(f"Artifact must be a regular file: {file_path}")
+
+    route = json.loads(route_file.read_text(encoding="utf-8"))
+    url = urlsplit(route["url"])
+    data = file_path.read_bytes()
+    headers = {
+        "Content-Type": content_type,
+        "Content-Length": str(len(data)),
+        "X-Turn-Token": route["token"],
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+    try:
+        conn.request("POST", endpoint, body=data, headers=headers)
+        response = conn.getresponse()
+        raw = response.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise GateError("Gate response exceeded 4 MiB limit.")
+        payload = json.loads(raw.decode("utf-8"))
+        if not (200 <= response.status < 300):
+            raise GateError(f"Gate rejected request ({response.status}): {payload}")
+        return payload
+    finally:
+        conn.close()

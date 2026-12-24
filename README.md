@@ -155,12 +155,32 @@ uv run --no-sync kaggle-agent contract <slug> \
 # ローカル CPU での fold 別評価と MLflow 記録
 uv run --no-sync kaggle-agent evaluate <slug> --script competitions/<slug>/workspace/src/baseline.py
 
-# ローカル状態・上位実験の確認（AI 非起動）
+# ローカル状態・上位実験・Colab 残高の確認（AI 非起動）
 uv run --no-sync kaggle-agent status <slug>
 uv run --no-sync kaggle-agent experiments <slug> --top 10
+uv run --no-sync kaggle-agent colab-status
+
+# Colab 1 ランタイム再利用 + HMA (flame-chase fixed_k) 探索実行
+uv run --no-sync kaggle-agent explore <slug> \
+  --profile test --compute cpu --k 1 \
+  --flame-chase /path/to/flame-chase \
+  --duration-seconds 340 --review-reserve-seconds 90 --review-turn-seconds 45
 ```
+
+### Colab + HMA 統合の設計ポイント（実機検証済み）
+
+- **信頼側 `GateServer`（`/evaluate`）への実行集約**: `hmz` の Landlock サンドボックス内では `~/.config/colab-cli/` への書き込みが拒否されるため、`kaggle-agent evaluate --gate-route .fixed-interrupt/route.json` は学習スクリプトを信頼側 `GateServer`（サンドボックス外）の `POST /evaluate` へ送信します。`GateServer` が再利用対象の単一 Colab ランタイム上で評価・MLflow 記録・blind ゲート受理を一括実行するため、AI エージェントに Colab 認証情報や `mlflow.db` / `trusted/` を触れさせません。
+- **データハッシュキャッシュ**: `data_sha256:folds_sha256` をリモートマーカーと比較し、2 回目以降の実験ではデータ再アップロードを省略します（実測: `exp-00001` `uploaded=true` → `exp-00002` `uploaded=false`）。
+- **モデル指定・予算ガード**: `explore --profile test` は `agy/<model>:auto` を明示指定し、`hmz` の NDJSON 出力から実使用モデルを照合して不一致を検知します。
+- **`config.toml` 相対パス解決**: `--config /path/to/config.toml` 指定時、`paths.competitions_dir` は `config.toml` の親ディレクトリ基準で解決されます（`workspace/` 等から呼び出しても参照がずれません）。
+
+### 実コンペ検証実績（`house-prices-advanced-regression-techniques` / Colab CPU / `k=1`）
+
+- `colab.provisioned` → 1 ランタイム再利用 → `colab.stopped`（終了後 `Active assignments: 0`, `Usage rate: 0.00/hr`, 残高 `199.99 CU`）
+- Turn 0 (`gemini-4-hydrogen-low`): `exp-00001`（`rmse_log_price: 0.153261`, `uploaded=true`, `sub-00001`）→ `submission_cap` で強制中断
+- Turn 1 (`gemini-helium-low`, 新規セッション): `exp-00002`（`rmse_log_price: 0.151532`, `uploaded=false`, `sub-00002`）→ `submission_cap` で強制中断
+- Review (`gemini-4-hydrogen-low`, 新規セッション) → `status: "complete"`, `accepted: 2`, `turns: 2`, `selected_submission_id: "sub-00002"`, MLflow 2 件 `COMMITTED`
 
 ## 次のステップ
 
-- Colab 実行基盤アダプターと Humanize (`hmz` / `flame-chase`) fixed-k 評価ゲートの統合。
-- 実コンペでのデータ取得（規約同意済みコンペ）・ベースライン・評価ゲート疎通確認。
+- 戦略更新（Strategist）、長期記憶（KNOWLEDGE / STRATEGY / HANDOFF 自動更新）、チェックポイントと中断・再開（`resume`）の実装。

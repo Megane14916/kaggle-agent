@@ -80,12 +80,16 @@ class HmaConfig(BaseModel):
     mode: Literal["fixed_k"] = "fixed_k"
     experiments_per_turn: int = Field(default=5, ge=1)
     segment_minutes: int = Field(default=60, ge=1)
+    flame_chase_path: Path | None = None
+    hmz_executable: str = "uvx"
 
 
 class ComputeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: Literal["local", "colab"] = "colab"
-    gpu: str = "L4"
+    gpu: str | None = "L4"
+    colab_executable: str = "colab"
+    colab_auth: Literal["adc", "oauth2"] = "adc"
     stop_on_exit: bool = True
     max_session_cu: float = Field(default=15.0, gt=0)
     max_competition_cu: float = Field(default=100.0, gt=0)
@@ -143,7 +147,11 @@ def load_config(path: Path | None = None) -> AppConfig:
             path = default_path
         else:
             return AppConfig()
-    if not path.is_file():
-        raise FileNotFoundError(f"Config file not found: {path}")
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    return AppConfig.model_validate(data)
+    resolved_path = path.resolve()
+    if not resolved_path.is_file():
+        raise FileNotFoundError(f"Config file not found: {resolved_path}")
+    data = tomllib.loads(resolved_path.read_text(encoding="utf-8"))
+    cfg = AppConfig.model_validate(data)
+    if not cfg.paths.competitions_dir.is_absolute():
+        cfg.paths.competitions_dir = (resolved_path.parent / cfg.paths.competitions_dir).resolve()
+    return cfg
