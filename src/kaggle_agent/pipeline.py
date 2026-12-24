@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +24,8 @@ from kaggle_agent.adapters.tracking import LoggedRun, MLflowTracker
 from kaggle_agent.budget import (
     BudgetExceededError,
     SessionBudgetTracker,
+    compute_time_budget,
+    load_budget_state,
     recover_orphan_vm_cu,
 )
 from kaggle_agent.config import AppConfig
@@ -32,6 +36,7 @@ from kaggle_agent.evaluation.contract import (
 )
 from kaggle_agent.evaluation.gate import GateServer, find_free_port, prepare_gate_paths
 from kaggle_agent.evaluation.metrics import is_better_score
+from kaggle_agent.isolation import IsolationError, resolve_isolation
 from kaggle_agent.leaderboard import (
     analyze_leaderboard_position,
     compute_medal_thresholds,
@@ -234,6 +239,7 @@ def reconcile_competition_state(
                 colab_adapter.stop(owned, paths=paths)
                 stopped_orphan = owned
                 state.owned_colab_session = None
+                recovered_cu = recover_orphan_vm_cu(paths, clear_ownership=True)
             else:
                 record_event(
                     paths,
@@ -241,15 +247,17 @@ def reconcile_competition_state(
                     details={"session_name": owned},
                 )
                 state.owned_colab_session = None
+                recovered_cu = recover_orphan_vm_cu(paths, clear_ownership=True)
         except ColabCliError as exc:
+            # Stop NOT confirmed -> keep VM ownership & tracking info, advance accounted_at only.
             record_event(
                 paths,
                 "reconcile.colab_check_failed",
                 details={"session_name": owned, "message": str(exc)[:300]},
             )
-        recovered_cu = recover_orphan_vm_cu(paths)
+            recovered_cu = recover_orphan_vm_cu(paths, clear_ownership=False)
     elif state.owned_colab_session is None:
-        recovered_cu = recover_orphan_vm_cu(paths)
+        recovered_cu = recover_orphan_vm_cu(paths, clear_ownership=True)
 
     save_pipeline_state(paths, state)
 
@@ -553,6 +561,7 @@ def _execute_hma_segment(
     plan_text: str,
     budget: SessionBudgetTracker,
     owned_session: str | None,
+    allow_weak_colab_isolation: bool,
     task_prompt: str | None,
     humanize_adapter: HumanizeAdapter | None,
 ) -> tuple[str, FixedKRunResult]:
@@ -568,6 +577,9 @@ def _execute_hma_segment(
     state.active_session_id = session_id
     save_pipeline_state(paths, state)
 
+    exploration_deadline_epoch = time.time() + min(
+        segment_seconds, budget.remaining_exploration_seconds
+    )
     port = find_free_port()
     gate_paths = prepare_gate_paths(
         paths,
@@ -580,8 +592,13 @@ def _execute_hma_segment(
         max_experiment_minutes=cfg.execution.max_experiment_minutes,
         isolation_mode=cfg.compute.isolation_mode,
         allow_unisolated_eval=active_profile.allow_unisolated_eval,
+        allow_weak_colab_isolation=allow_weak_colab_isolation,
         docker_image=cfg.compute.docker_image,
         enforce_invocation_budget=True,
+        budget_session_id=budget.session_id,
+        exploration_deadline_epoch=exploration_deadline_epoch,
+        max_session_cu=budget.effective_max_session_cu,
+        max_competition_cu=budget.effective_max_competition_cu,
     )
     eval_cmd_parts = [
         eval_cmd_executable,
@@ -664,8 +681,44 @@ def _checkpoint_cu_safe(
     budget.checkpoint_vm_cu(
         current_balance=bal,
         current_total_rate=rate,
+        polled_live=(bal is not None or rate is not None),
         raise_if_exceeded=raise_if_exceeded,
     )
+
+
+def _metadata_is_stale(paths: CompetitionPaths, max_age_seconds: float) -> bool:
+    meta = load_competition_metadata(paths)
+    if meta.field_status and any(not v.get("ok") for v in meta.field_status.values()):
+        return True
+    ref = meta.last_refreshed_at
+    if not ref:
+        return True
+    try:
+        dt = datetime.fromisoformat(ref.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - dt).total_seconds() >= max_age_seconds
+    except ValueError:
+        return True
+
+
+def _validate_backend_isolation_preflight(
+    cfg: AppConfig,
+    *,
+    compute: Literal["local", "cpu", "colab"],
+    allow_unisolated_local: bool,
+    allow_weak_colab: bool,
+) -> None:
+    """Validate isolation policy BEFORE allocating Colab VMs, HMA, or AI budget."""
+    if compute in {"cpu", "colab"}:
+        if not allow_weak_colab:
+            raise IsolationError(
+                "Colab execution runs as a single VM user (strong OS isolation unavailable) "
+                "and allow_weak_colab_isolation=False forbids running on Colab. "
+                "Set allow_weak_colab_isolation=true or pass --allow-weak-colab-isolation."
+            )
+    else:
+        resolve_isolation(cfg.compute.isolation_mode, allow_unisolated=allow_unisolated_local)
 
 
 def run_resume_segment(
@@ -679,6 +732,7 @@ def run_resume_segment(
     compute: Literal["local", "cpu", "colab"] = "cpu",
     gpu: str | None = None,
     allow_gpu: bool | None = None,
+    allow_weak_colab_isolation: bool | None = None,
     k: int | None = None,
     duration_seconds: int | None = None,
     review_reserve_seconds: int = 90,
@@ -695,6 +749,7 @@ def run_resume_segment(
     agy_adapter: AntigravityAdapter | None = None,
     colab_adapter: ColabAdapter | None = None,
     humanize_adapter: HumanizeAdapter | None = None,
+    _lock_held: bool = False,
 ) -> ResumeSummary:
     """Execute reconciled outer strategy loop starting fresh HMA fixed-k segments."""
     if not paths.pipeline_file.is_file():
@@ -704,25 +759,32 @@ def run_resume_segment(
 
     active_profile = cfg.get_profile(profile)
     selected_gpu = "CPU" if compute in {"local", "cpu"} else (gpu or cfg.compute.gpu or "CPU")
-    if budget is None:
-        total_wall = float(
-            duration_seconds
-            if duration_seconds is not None
-            else cfg.execution.default_duration_minutes * 60
+    effective_weak_colab = (
+        active_profile.allow_weak_colab_isolation
+        if allow_weak_colab_isolation is None
+        else allow_weak_colab_isolation
+    )
+
+    # Validate isolation & GPU authorization BEFORE acquiring locks or touching budget.json!
+    _validate_backend_isolation_preflight(
+        cfg,
+        compute=compute,
+        allow_unisolated_local=active_profile.allow_unisolated_eval,
+        allow_weak_colab=effective_weak_colab,
+    )
+    eff_allow_gpu = active_profile.allow_gpu if allow_gpu is None else allow_gpu
+    if compute in {"cpu", "colab"} and selected_gpu.upper() != "CPU" and not eff_allow_gpu:
+        raise BudgetExceededError(
+            f"GPU allocation ({selected_gpu}) is forbidden by the active profile. "
+            "Explicit permission (--allow-gpu) is required."
         )
-        finalize_reserve = float(cfg.execution.finalize_reserve_minutes * 60)
-        if finalize_reserve >= total_wall:
-            finalize_reserve = max(0.0, total_wall * 0.2)
-        budget = SessionBudgetTracker(
-            paths=paths,
-            profile=active_profile,
-            compute=cfg.compute,
-            total_wall_seconds=total_wall,
-            finalize_reserve_seconds=finalize_reserve,
-            allow_gpu=allow_gpu,
-        )
-    if compute in {"cpu", "colab"}:
-        budget.check_gpu_allowed(selected_gpu)
+
+    # Validate time budget upfront (profile cap applied BEFORE finalize reserve adjustment!).
+    total_wall, finalize_reserve, _ = compute_time_budget(
+        requested_seconds=float(duration_seconds) if duration_seconds is not None else None,
+        profile=active_profile,
+        execution=cfg.execution,
+    )
 
     experiments_per_turn = k if k is not None else cfg.hma.experiments_per_turn
     c_adapter = colab_adapter or (
@@ -735,7 +797,22 @@ def run_resume_segment(
         else None
     )
 
-    with run_lock(paths):
+    from contextlib import nullcontext
+
+    lock_cm = nullcontext() if _lock_held else run_lock(paths)
+    with lock_cm:
+        # Initialize & bind budget tracker ONLY AFTER run_lock is held so a duplicate
+        # invocation that hits LockHeldError never clobbers the active session's budget.json!
+        if budget is None:
+            budget = SessionBudgetTracker(
+                paths=paths,
+                profile=active_profile,
+                compute=cfg.compute,
+                total_wall_seconds=total_wall,
+                finalize_reserve_seconds=finalize_reserve,
+                allow_gpu=allow_gpu,
+                activate_session=True,
+            )
         # Clear any stale stop request from a previous run when user explicitly starts/resumes.
         clear_stop_request(paths)
         reconciliation = reconcile_competition_state(paths, colab_adapter=c_adapter)
@@ -781,6 +858,15 @@ def run_resume_segment(
         balance_before: float | None = None
         rate_before: float | None = None
         if stop_reason == "completed" and compute in {"cpu", "colab"} and c_adapter is not None:
+            # Refuse to provision a new VM if a previous owned VM could not be confirmed stopped!
+            persisted_state = load_pipeline_state(paths)
+            persisted_budget = load_budget_state(paths)
+            if persisted_state.owned_colab_session or persisted_budget.owned_vm_session:
+                leftover = persisted_state.owned_colab_session or persisted_budget.owned_vm_session
+                raise ColabCliError(
+                    f"Previous owned Colab session {leftover!r} could not be confirmed stopped. "
+                    "Resolve or stop it before provisioning a new runtime."
+                )
             try:
                 usage = c_adapter.usage()
                 balance_before = usage.balance_cu
@@ -846,6 +932,18 @@ def run_resume_segment(
                     except BudgetExceededError:
                         stop_reason = "cu_budget_exhausted"
                         break
+
+                # Periodically refresh LB at segment boundaries when stale (long runs).
+                if seg_idx > 0 and _metadata_is_stale(
+                    paths, max(1800.0, float(cfg.hma.segment_minutes) * 60.0)
+                ):
+                    try:
+                        t = budget.phase_timeout(45.0, stage="segment_refresh", exploration=True)
+                        refresh_competition_status(
+                            paths, kaggle_adapter=kaggle_adapter, timeout_seconds=t
+                        )
+                    except (BudgetExceededError, KaggleCliError):
+                        pass
 
                 # Detect stagnation from MLflow history for active validation version.
                 stagnated = False
@@ -917,6 +1015,7 @@ def run_resume_segment(
                         plan_text=plan_text,
                         budget=budget,
                         owned_session=owned_session,
+                        allow_weak_colab_isolation=effective_weak_colab,
                         task_prompt=task_prompt,
                         humanize_adapter=humanize_adapter,
                     )
@@ -955,24 +1054,48 @@ def run_resume_segment(
             stop_reason = "segment_error"
             raise
         finally:
-            # Safe teardown always runs, even past the exploration deadline.
+            # Safe teardown always runs, independently guarded so no failure skips state saves.
             if owned_session is not None and c_adapter is not None and cfg.compute.stop_on_exit:
                 balance_after: float | None = None
+                confirmed_stopped = False
                 cur_state = load_pipeline_state(paths)
                 if cur_state.owned_colab_session == owned_session:
                     try:
                         c_adapter.stop(owned_session, paths=paths)
+                        confirmed_stopped = True
                     except Exception as exc:
                         record_event(
                             paths,
                             "colab.stop_failed",
                             details={"session_name": owned_session, "error": str(exc)[:300]},
                         )
+                        try:
+                            active_vms = c_adapter.sessions()
+                            if owned_session not in active_vms:
+                                confirmed_stopped = True
+                                cur_state = load_pipeline_state(paths)
+                                if cur_state.owned_colab_session == owned_session:
+                                    cur_state.owned_colab_session = None
+                                    save_pipeline_state(paths, cur_state)
+                        except Exception:
+                            confirmed_stopped = False
+                else:
+                    confirmed_stopped = True
                 try:
                     balance_after = c_adapter.usage().balance_cu
                 except Exception:
                     balance_after = None
-                budget.mark_vm_stopped(balance_after=balance_after)
+                try:
+                    budget.mark_vm_stopped(
+                        balance_after=balance_after,
+                        confirmed_stopped=confirmed_stopped,
+                    )
+                except Exception as exc:
+                    record_event(
+                        paths,
+                        "budget.finalize_failed",
+                        details={"error": str(exc)[:300]},
+                    )
 
             if (
                 not is_stop_requested(paths)
@@ -981,32 +1104,41 @@ def run_resume_segment(
                 and budget.remaining_agent_invocations >= 1
                 and budget.remaining_total_seconds >= 10.0
             ):
-                knowledge_updated = update_knowledge_summary(
-                    paths,
-                    adapter=agy_adapter,
-                    model=active_profile.agy_model,
-                    profile=active_profile,
-                    budget=budget,
-                    use_ai=True,
-                )
+                try:
+                    knowledge_updated = update_knowledge_summary(
+                        paths,
+                        adapter=agy_adapter,
+                        model=active_profile.agy_model,
+                        profile=active_profile,
+                        budget=budget,
+                        use_ai=True,
+                    )
+                except Exception as exc:
+                    record_event(
+                        paths,
+                        "knowledge.finalize_failed",
+                        details={"error": str(exc)[:300]},
+                    )
 
-            end_state = load_pipeline_state(paths)
-            end_state.phase = "PAUSED"
-            end_state.active_session_id = None
-            save_pipeline_state(paths, end_state)
-            save_checkpoint(
-                paths,
-                last_action=(
-                    f"探索を終了（segments={segments_completed}, "
-                    f"last=`{last_session_id or 'none'}`, "
-                    f"accepted={last_result.accepted if last_result else 0}）。"
-                ),
-                stop_reason=stop_reason,
-                next_steps=[f"`kaggle-agent resume {paths.slug}` で次区間を開始する。"],
-                artifacts=["STATUS.md", "STRATEGY.md", "KNOWLEDGE.md", "HANDOFF.md"],
-                commit_message=f"Save checkpoint after {last_session_id or 'session'}",
-            )
-            budget.record_postprocess_overrun()
+            try:
+                end_state = load_pipeline_state(paths)
+                end_state.phase = "PAUSED"
+                end_state.active_session_id = None
+                save_pipeline_state(paths, end_state)
+                save_checkpoint(
+                    paths,
+                    last_action=(
+                        f"探索を終了（segments={segments_completed}, "
+                        f"last=`{last_session_id or 'none'}`, "
+                        f"accepted={last_result.accepted if last_result else 0}）。"
+                    ),
+                    stop_reason=stop_reason,
+                    next_steps=[f"`kaggle-agent resume {paths.slug}` で次区間を開始する。"],
+                    artifacts=["STATUS.md", "STRATEGY.md", "KNOWLEDGE.md", "HANDOFF.md"],
+                    commit_message=f"Save checkpoint after {last_session_id or 'session'}",
+                )
+            finally:
+                budget.record_postprocess_overrun()
 
     if last_result is None:
         last_result = FixedKRunResult(

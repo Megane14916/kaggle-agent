@@ -223,6 +223,10 @@ class MLflowTracker:
             )
         return None
 
+    def set_run_tag(self, run_id: str, key: str, value: str) -> None:
+        """Update a single metadata tag on an existing MLflow run (e.g. gate status)."""
+        self._client.set_tag(run_id, key, str(value)[:250])
+
     @staticmethod
     def mlflow_version() -> str:
         return mlflow.__version__

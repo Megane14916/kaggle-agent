@@ -176,16 +176,36 @@ class ColabAdapter:
         proc = self._run(["status", "-s", name], timeout=60.0)
         return (proc.stdout or "").strip()
 
-    def upload(self, session_name: str, local_path: Path, remote_path: str) -> None:
+    def upload(
+        self,
+        session_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> None:
         name = validate_session_name(session_name)
         if not local_path.is_file():
             raise FileNotFoundError(f"Local upload file not found: {local_path}")
-        self._run(["upload", "-s", name, str(local_path), remote_path], timeout=300.0)
+        effective = min(300.0, timeout_seconds) if timeout_seconds is not None else 300.0
+        if effective <= 0.0:
+            raise ColabCliError("No remaining time budget for Colab upload.")
+        self._run(["upload", "-s", name, str(local_path), remote_path], timeout=effective)
 
-    def download(self, session_name: str, remote_path: str, local_path: Path) -> None:
+    def download(
+        self,
+        session_name: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> None:
         name = validate_session_name(session_name)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        self._run(["download", "-s", name, remote_path, str(local_path)], timeout=300.0)
+        effective = min(300.0, timeout_seconds) if timeout_seconds is not None else 300.0
+        if effective <= 0.0:
+            raise ColabCliError("No remaining time budget for Colab download.")
+        self._run(["download", "-s", name, remote_path, str(local_path)], timeout=effective)
 
     def exec_python_file(
         self,
@@ -197,9 +217,12 @@ class ColabAdapter:
         name = validate_session_name(session_name)
         if not script_path.is_file():
             raise FileNotFoundError(f"Remote exec script not found: {script_path}")
+        effective = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
+        if effective <= 0.0:
+            raise ColabCliError("No remaining time budget for Colab exec.")
         proc = self._run(
             ["exec", "-s", name, "-f", str(script_path)],
-            timeout=timeout_seconds or self.timeout_seconds,
+            timeout=effective,
         )
         return proc.stdout or ""
 
@@ -209,11 +232,25 @@ class ColabAdapter:
         paths: CompetitionPaths,
         data_manifest_sha256: str,
         files_to_sync: list[tuple[Path, str]],
+        *,
+        timeout_seconds: float | None = None,
     ) -> bool:
         """Hash-check remote data marker; upload files only when missing or outdated.
 
         Returns True if an upload occurred, False if the cached remote copy was reused.
         """
+        import time
+
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+
+        def _rem(cap: float) -> float:
+            if deadline is None:
+                return cap
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                raise ColabCliError("No remaining time budget for Colab data sync.")
+            return min(cap, left)
+
         remote_root = f"/content/kaggle_agent/{paths.slug}"
         marker_path = f"{remote_root}/data_manifest.sha256"
 
@@ -231,7 +268,7 @@ class ColabAdapter:
             )
             check_script = Path(tf.name)
         try:
-            out = self.exec_python_file(session_name, check_script, timeout_seconds=60.0)
+            out = self.exec_python_file(session_name, check_script, timeout_seconds=_rem(60.0))
         finally:
             check_script.unlink(missing_ok=True)
 
@@ -253,12 +290,12 @@ class ColabAdapter:
             )
             mkdir_script = Path(tf.name)
         try:
-            self.exec_python_file(session_name, mkdir_script, timeout_seconds=60.0)
+            self.exec_python_file(session_name, mkdir_script, timeout_seconds=_rem(60.0))
         finally:
             mkdir_script.unlink(missing_ok=True)
 
         for local_file, remote_dest in files_to_sync:
-            self.upload(session_name, local_file, remote_dest)
+            self.upload(session_name, local_file, remote_dest, timeout_seconds=_rem(300.0))
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
@@ -272,7 +309,7 @@ class ColabAdapter:
             )
             mark_script = Path(tf.name)
         try:
-            self.exec_python_file(session_name, mark_script, timeout_seconds=60.0)
+            self.exec_python_file(session_name, mark_script, timeout_seconds=_rem(60.0))
         finally:
             mark_script.unlink(missing_ok=True)
         return True
@@ -343,20 +380,40 @@ class ColabAdapter:
                 "print('FOLD_DIR_READY')\n"
             )
             prep_script = Path(tf.name)
+        import time
+
+        fold_deadline = time.monotonic() + timeout_seconds
+
+        def _rem(cap: float) -> float:
+            left = fold_deadline - time.monotonic()
+            if left <= 0.0:
+                raise ColabCliError("No remaining time budget for remote Colab fold.")
+            return min(cap, left)
+
         try:
-            self.exec_python_file(
-                session_name, prep_script, timeout_seconds=min(60.0, timeout_seconds)
-            )
+            self.exec_python_file(session_name, prep_script, timeout_seconds=_rem(60.0))
         finally:
             prep_script.unlink(missing_ok=True)
 
-        self.upload(session_name, script_path, remote_script)
+        self.upload(session_name, script_path, remote_script, timeout_seconds=_rem(300.0))
         if source_bundle_path is not None and source_bundle_path.is_file():
-            self.upload(session_name, source_bundle_path, remote_bundle)
+            self.upload(
+                session_name, source_bundle_path, remote_bundle, timeout_seconds=_rem(300.0)
+            )
         if per_fold_isolated:
             assert local_fold_train_csv is not None and local_fold_valid_features_csv is not None
-            self.upload(session_name, local_fold_train_csv, remote_train_local)
-            self.upload(session_name, local_fold_valid_features_csv, remote_valid_local)
+            self.upload(
+                session_name,
+                local_fold_train_csv,
+                remote_train_local,
+                timeout_seconds=_rem(300.0),
+            )
+            self.upload(
+                session_name,
+                local_fold_valid_features_csv,
+                remote_valid_local,
+                timeout_seconds=_rem(300.0),
+            )
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
@@ -467,18 +524,27 @@ class ColabAdapter:
             )
             run_script = Path(tf.name)
         try:
-            out = self.exec_python_file(
-                session_name, run_script, timeout_seconds=timeout_seconds + 30.0
-            )
+            exec_budget = _rem(timeout_seconds)
+            wrapper_payload["timeout_seconds"] = exec_budget
+            out = self.exec_python_file(session_name, run_script, timeout_seconds=exec_budget)
             if "FOLD_OK|" not in out:
                 raise ColabCliError(f"Remote fold {fold_idx} did not confirm success: {out[:500]}")
 
-            self.download(session_name, remote_valid_pred, local_valid_pred_out)
+            self.download(
+                session_name, remote_valid_pred, local_valid_pred_out, timeout_seconds=_rem(300.0)
+            )
             if local_test_pred_out is not None and "FOLD_OK|HAS_TEST" in out:
-                self.download(session_name, remote_test_pred, local_test_pred_out)
+                self.download(
+                    session_name,
+                    remote_test_pred,
+                    local_test_pred_out,
+                    timeout_seconds=_rem(300.0),
+                )
             if local_env_out is not None:
                 try:
-                    self.download(session_name, remote_env_json, local_env_out)
+                    self.download(
+                        session_name, remote_env_json, local_env_out, timeout_seconds=_rem(60.0)
+                    )
                 except ColabCliError:
                     pass
         finally:

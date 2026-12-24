@@ -164,7 +164,12 @@ def test_live_cu_rate_isolation_and_orphan_recovery(tmp_path: Path) -> None:
     assert vm_rate == pytest.approx(4.5)
 
     # Simulate 10 minutes elapsed -> 4.5 * (10/60) = 0.75 CU >= 0.5 limit -> BudgetExceededError!
-    budget._vm_last_monotonic -= 600.0
+    from kaggle_agent.budget import update_budget_state
+
+    def _backdate(b: Any) -> None:
+        b.owned_vm_last_accounted_at = time.time() - 600.0
+
+    update_budget_state(paths, _backdate)
     with pytest.raises(BudgetExceededError, match="Session CU budget reached"):
         budget.checkpoint_vm_cu(current_balance=99.0, current_total_rate=6.5)
 
@@ -189,7 +194,7 @@ def test_colab_refuses_unisolated_eval_when_disallowed(tmp_path: Path) -> None:
         colab_session="ka-vm",
         allow_unisolated_eval=False,
     )
-    with pytest.raises(IsolationError, match="allow_unisolated_eval=False"):
+    with pytest.raises(IsolationError, match="allow_weak_colab_isolation=False"):
         evaluator.run_experiment(paths.src_dir / "baseline.py")
 
 

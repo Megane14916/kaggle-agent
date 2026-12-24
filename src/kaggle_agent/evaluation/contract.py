@@ -121,7 +121,8 @@ def create_validation_contract(
     metric: str,
     n_splits: int = 5,
     seed: int = 42,
-    version: int = 1,
+    version: int | None = None,
+    auto_bump_version: bool = False,
     cv_strategy: CvStrategy | None = None,
     group_column: str | None = None,
     leakage_notes: list[str] | None = None,
@@ -129,7 +130,13 @@ def create_validation_contract(
     test_file: str | None = "test.csv",
     sample_submission_file: str | None = "sample_submission.csv",
 ) -> ValidationContract:
-    """Create and persist a fixed CV fold manifest and validation contract."""
+    """Create and persist a fixed CV fold manifest and validation contract.
+
+    Prevents silently overwriting an existing contract version with different settings:
+    - If an identical contract already exists, returns it unchanged (no version bump).
+    - If settings differ and `auto_bump_version=True` (or `version is None`), increments version.
+    - If settings differ and an explicit `version <= existing.version` is given, raises ValueError.
+    """
     spec = get_metric(metric)
     if task_type not in spec.task_types:
         raise ValueError(f"Metric {metric!r} does not support task_type {task_type!r}.")
@@ -206,10 +213,6 @@ def create_validation_contract(
     fold_frame["row_index"] = np.arange(len(train_df), dtype=np.int64)
     fold_frame["fold"] = folds
 
-    paths.trusted.mkdir(parents=True, exist_ok=True)
-    fold_frame.to_parquet(paths.folds_file, index=False)
-    folds_sha = sha256_file(paths.folds_file)
-
     resolved_test = test_file if (test_file and (paths.data / test_file).is_file()) else None
     resolved_sample = (
         sample_submission_file
@@ -217,8 +220,44 @@ def create_validation_contract(
         else None
     )
 
+    # Compare against existing contract before mutating files so identical retries stay clean
+    # and different conditions never silently overwrite the same version number!
+    target_version = 1 if version is None else version
+    if paths.validation_file.is_file():
+        existing = load_validation_contract(paths)
+        same_spec = (
+            existing.task_type == task_type
+            and existing.target == target
+            and existing.id_columns == id_columns
+            and existing.metric == metric
+            and existing.direction == spec.direction
+            and existing.cv_strategy == chosen_strategy
+            and existing.group_column == group_column
+            and existing.n_splits == n_splits
+            and existing.seed == seed
+            and existing.train_file == train_file
+            and existing.test_file == resolved_test
+            and existing.sample_submission_file == resolved_sample
+            and existing.data_sha256 == manifest.manifest_sha256
+        )
+        if same_spec and (version is None or version == existing.version):
+            return existing
+        if not same_spec:
+            if version is None or auto_bump_version:
+                target_version = existing.version + 1
+            elif version <= existing.version:
+                raise ValueError(
+                    f"Cannot overwrite validation contract v{existing.version} with different "
+                    f"settings (requested v{version}). Use version={existing.version + 1} or "
+                    "auto_bump_version=True."
+                )
+
+    paths.trusted.mkdir(parents=True, exist_ok=True)
+    fold_frame.to_parquet(paths.folds_file, index=False)
+    folds_sha = sha256_file(paths.folds_file)
+
     contract = ValidationContract(
-        version=version,
+        version=target_version,
         task_type=task_type,
         target=target,
         id_columns=id_columns,

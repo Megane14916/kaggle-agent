@@ -68,6 +68,7 @@ class AgentProfileConfig(BaseModel):
     allow_model_fallback: bool = False
     allow_gpu: bool = False
     allow_unisolated_eval: bool = False
+    allow_weak_colab_isolation: bool = False
     max_agent_invocations: int = Field(default=6, ge=1)
     max_duration_minutes: int = Field(default=10, ge=1)
 
@@ -92,6 +93,7 @@ class ProfilesConfig(BaseModel):
             allow_model_fallback=False,
             allow_gpu=False,
             allow_unisolated_eval=True,
+            allow_weak_colab_isolation=True,
             max_agent_invocations=6,
             max_duration_minutes=10,
         )
@@ -105,6 +107,7 @@ class ProfilesConfig(BaseModel):
             allow_model_fallback=False,
             allow_gpu=True,
             allow_unisolated_eval=False,
+            allow_weak_colab_isolation=False,
             max_agent_invocations=100,
             max_duration_minutes=360,
         )

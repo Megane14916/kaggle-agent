@@ -27,6 +27,8 @@ class FakeColabAdapter:
         paths: Any,
         data_manifest_sha256: str,
         files_to_sync: list[tuple[Path, str]],
+        *,
+        timeout_seconds: float | None = None,
     ) -> bool:
         self.sync_calls.append(session_name)
         if data_manifest_sha256 in self._synced_keys:

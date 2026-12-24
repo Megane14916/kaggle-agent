@@ -11,7 +11,11 @@ import typer
 
 from kaggle_agent.adapters.colab import ColabAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
-from kaggle_agent.budget import BudgetExceededError, SessionBudgetTracker
+from kaggle_agent.budget import (
+    BudgetExceededError,
+    SessionBudgetTracker,
+    compute_time_budget,
+)
 from kaggle_agent.config import load_config, normalize_slug
 from kaggle_agent.doctor import run_doctor
 from kaggle_agent.evaluation.auto_contract import (
@@ -27,8 +31,10 @@ from kaggle_agent.evaluation.contract import (
 from kaggle_agent.evaluation.gate import evaluate_script_via_gate_route
 from kaggle_agent.evaluation.metrics import TaskType
 from kaggle_agent.evaluation.runner import LocalEvaluator
+from kaggle_agent.isolation import IsolationError
 from kaggle_agent.memory import refresh_status_md
 from kaggle_agent.pipeline import (
+    _validate_backend_isolation_preflight,
     reconcile_competition_state,
     refresh_competition_status,
     run_resume_segment,
@@ -42,10 +48,12 @@ from kaggle_agent.prepare import (
 from kaggle_agent.report import generate_report_md
 from kaggle_agent.state import (
     CompetitionPaths,
+    LockHeldError,
     latest_experiment_statuses,
     load_competition_metadata,
     load_pipeline_state,
     record_event,
+    run_lock,
     save_pipeline_state,
 )
 from kaggle_agent.strategy import generate_strategy_plan
@@ -157,7 +165,10 @@ def cmd_contract(
     ] = None,
     n_splits: Annotated[int | None, typer.Option("--n-splits", help="Number of CV folds.")] = None,
     seed: Annotated[int | None, typer.Option("--seed", help="Random seed.")] = None,
-    version: Annotated[int, typer.Option("--version", help="Contract version.")] = 1,
+    version: Annotated[
+        int | None,
+        typer.Option("--version", help="Explicit version (auto-bumps when omitted and changed)."),
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
     """Create or version a fixed validation contract and folds manifest."""
@@ -167,18 +178,22 @@ def cmd_contract(
         typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
         raise typer.Exit(code=1)
 
-    contract = create_validation_contract(
-        paths,
-        task_type=task_type,
-        target=target,
-        id_columns=list(id_column),
-        metric=metric,
-        cv_strategy=cv_strategy,
-        group_column=group_column,
-        n_splits=n_splits if n_splits is not None else cfg.evaluation.default_n_splits,
-        seed=seed if seed is not None else cfg.evaluation.seed,
-        version=version,
-    )
+    try:
+        contract = create_validation_contract(
+            paths,
+            task_type=task_type,
+            target=target,
+            id_columns=list(id_column),
+            metric=metric,
+            cv_strategy=cv_strategy,
+            group_column=group_column,
+            n_splits=n_splits if n_splits is not None else cfg.evaluation.default_n_splits,
+            seed=seed if seed is not None else cfg.evaluation.seed,
+            version=version,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     state = load_pipeline_state(paths)
     state.phase = "PREPARED"
     save_pipeline_state(paths, state)
@@ -269,6 +284,7 @@ def cmd_evaluate(
         colab_session=colab_session if backend == "colab" else None,
         isolation_mode=cfg.compute.isolation_mode,
         allow_unisolated_eval=active_profile.allow_unisolated_eval,
+        allow_weak_colab_isolation=active_profile.allow_weak_colab_isolation,
         docker_image=cfg.compute.docker_image,
     )
     result = evaluator.run_experiment(
@@ -321,6 +337,13 @@ def cmd_explore(
     allow_gpu: Annotated[
         bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
     ] = None,
+    allow_weak_colab_isolation: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-weak-colab-isolation/--no-allow-weak-colab-isolation",
+            help="Explicitly allow Colab single-VM-user execution (labels stay local).",
+        ),
+    ] = None,
     k: Annotated[
         int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
     ] = None,
@@ -354,6 +377,7 @@ def cmd_explore(
             compute=compute,
             gpu=gpu,
             allow_gpu=allow_gpu,
+            allow_weak_colab_isolation=allow_weak_colab_isolation,
             k=k,
             duration_seconds=duration_seconds,
             review_reserve_seconds=review_reserve_seconds,
@@ -364,8 +388,8 @@ def cmd_explore(
             max_segments=1,
             task_prompt=task_prompt,
         )
-    except BudgetExceededError as exc:
-        typer.echo(f"Budget exceeded: {exc}", err=True)
+    except (BudgetExceededError, IsolationError, LockHeldError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(
@@ -563,6 +587,13 @@ def cmd_resume(
     allow_gpu: Annotated[
         bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
     ] = None,
+    allow_weak_colab_isolation: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-weak-colab-isolation/--no-allow-weak-colab-isolation",
+            help="Explicitly allow Colab single-VM-user execution (labels stay local).",
+        ),
+    ] = None,
     k: Annotated[
         int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
     ] = None,
@@ -609,6 +640,7 @@ def cmd_resume(
             compute=compute,
             gpu=gpu,
             allow_gpu=allow_gpu,
+            allow_weak_colab_isolation=allow_weak_colab_isolation,
             k=k,
             duration_seconds=duration_seconds,
             review_reserve_seconds=review_reserve_seconds,
@@ -620,8 +652,8 @@ def cmd_resume(
             max_segments=max_segments,
             task_prompt=task_prompt,
         )
-    except BudgetExceededError as exc:
-        typer.echo(f"Budget exceeded: {exc}", err=True)
+    except (BudgetExceededError, IsolationError, LockHeldError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(
@@ -819,6 +851,13 @@ def cmd_run(
     allow_gpu: Annotated[
         bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
     ] = None,
+    allow_weak_colab_isolation: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-weak-colab-isolation/--no-allow-weak-colab-isolation",
+            help="Explicitly allow Colab single-VM-user execution (labels stay local).",
+        ),
+    ] = None,
     k: Annotated[int | None, typer.Option("--k", min=1, help="Experiments per HMA turn.")] = None,
     duration_seconds: Annotated[
         int | None, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
@@ -850,6 +889,40 @@ def cmd_run(
         )
         raise typer.Exit(code=1)
 
+    fc_path = flame_chase_path or cfg.hma.flame_chase_path
+    if fc_path is None:
+        typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
+        raise typer.Exit(code=2)
+
+    effective_weak_colab = (
+        active_profile.allow_weak_colab_isolation
+        if allow_weak_colab_isolation is None
+        else allow_weak_colab_isolation
+    )
+    selected_gpu = "CPU" if compute in {"local", "cpu"} else (gpu or cfg.compute.gpu or "CPU")
+    try:
+        # Validate isolation policy, GPU permission, and time budget BEFORE init/AI/Colab!
+        _validate_backend_isolation_preflight(
+            cfg,
+            compute=compute,
+            allow_unisolated_local=active_profile.allow_unisolated_eval,
+            allow_weak_colab=effective_weak_colab,
+        )
+        eff_allow_gpu = active_profile.allow_gpu if allow_gpu is None else allow_gpu
+        if compute in {"cpu", "colab"} and selected_gpu.upper() != "CPU" and not eff_allow_gpu:
+            raise BudgetExceededError(
+                f"GPU allocation ({selected_gpu}) is forbidden by the active profile. "
+                "Explicit permission (--allow-gpu) is required."
+            )
+        total_wall, finalize_reserve, _ = compute_time_budget(
+            requested_seconds=float(duration_seconds) if duration_seconds is not None else None,
+            profile=active_profile,
+            execution=cfg.execution,
+        )
+    except (IsolationError, BudgetExceededError) as exc:
+        typer.echo(f"Preflight rejected: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     contract_opts: ContractOptions | None = None
     if any(v is not None for v in (task_type, target, metric, id_column)):
         if not (task_type and target and metric and id_column):
@@ -868,89 +941,81 @@ def cmd_run(
             seed=seed if seed is not None else cfg.evaluation.seed,
         )
 
-    paths, _, contract = initialize_competition(
-        slug_or_url,
-        config=cfg,
-        download_data=not skip_download,
-        fetch_metadata=True,
-        contract_options=contract_opts,
-    )
-    # Create ONE shared budget tracker covering auto-contract, Strategist, HMA, and final summary.
-    total_wall = float(
-        duration_seconds
-        if duration_seconds is not None
-        else cfg.execution.default_duration_minutes * 60
-    )
-    finalize_reserve = float(cfg.execution.finalize_reserve_minutes * 60)
-    if finalize_reserve >= total_wall:
-        finalize_reserve = max(0.0, total_wall * 0.2)
-    shared_budget = SessionBudgetTracker(
-        paths=paths,
-        profile=active_profile,
-        compute=cfg.compute,
-        total_wall_seconds=total_wall,
-        finalize_reserve_seconds=finalize_reserve,
-        allow_gpu=allow_gpu,
-    )
-    if contract is None:
-        if no_ai_strategy:
-            typer.echo(
-                json.dumps(
-                    {
-                        "slug": paths.slug,
-                        "status": "INITIALIZED_NEEDS_CONTRACT",
-                        "next_step": f"kaggle-agent contract {paths.slug} --task-type ...",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return
-        try:
-            contract = propose_and_create_contract(
-                paths,
-                model=active_profile.agy_model,
-                default_n_splits=n_splits or cfg.evaluation.default_n_splits,
-                seed=seed or cfg.evaluation.seed,
-                profile=active_profile,
-                budget=shared_budget,
-            )
-        except BudgetExceededError as exc:
-            typer.echo(f"Budget exceeded: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-        except UnsupportedCompetitionError as exc:
-            typer.echo(f"Unsupported competition for automatic contract: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-
-    fc_path = flame_chase_path or cfg.hma.flame_chase_path
-    if fc_path is None:
-        typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
-        raise typer.Exit(code=2)
-
     try:
-        summary = run_resume_segment(
-            paths,
-            cfg=cfg,
-            flame_chase_path=fc_path,
-            eval_cmd_executable=_ka_executable(),
-            config_path=config,
-            profile=profile,
-            compute=compute,
-            gpu=gpu,
-            allow_gpu=allow_gpu,
-            k=k,
-            duration_seconds=duration_seconds,
-            review_reserve_seconds=review_reserve_seconds,
-            review_turn_seconds=review_turn_seconds,
-            rest_seconds=rest_seconds,
-            refresh=True,
-            gather_intel=True,
-            use_ai_strategy=not no_ai_strategy,
-            max_segments=max_segments,
-            budget=shared_budget,
-        )
-    except BudgetExceededError as exc:
-        typer.echo(f"Budget exceeded: {exc}", err=True)
+        with run_lock(paths):
+            paths, _, contract = initialize_competition(
+                slug_or_url,
+                config=cfg,
+                download_data=not skip_download,
+                fetch_metadata=True,
+                contract_options=contract_opts,
+            )
+            shared_budget = SessionBudgetTracker(
+                paths=paths,
+                profile=active_profile,
+                compute=cfg.compute,
+                total_wall_seconds=total_wall,
+                finalize_reserve_seconds=finalize_reserve,
+                allow_gpu=allow_gpu,
+                activate_session=True,
+            )
+            if contract is None:
+                if no_ai_strategy:
+                    typer.echo(
+                        json.dumps(
+                            {
+                                "slug": paths.slug,
+                                "status": "INITIALIZED_NEEDS_CONTRACT",
+                                "next_step": f"kaggle-agent contract {paths.slug} --task-type ...",
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                    return
+                try:
+                    contract = propose_and_create_contract(
+                        paths,
+                        model=active_profile.agy_model,
+                        default_n_splits=n_splits or cfg.evaluation.default_n_splits,
+                        seed=seed or cfg.evaluation.seed,
+                        profile=active_profile,
+                        budget=shared_budget,
+                    )
+                except UnsupportedCompetitionError as exc:
+                    typer.echo(
+                        f"Unsupported competition for automatic contract: {exc}", err=True
+                    )
+                    raise typer.Exit(code=1) from exc
+
+            summary = run_resume_segment(
+                paths,
+                cfg=cfg,
+                flame_chase_path=fc_path,
+                eval_cmd_executable=_ka_executable(),
+                config_path=config,
+                profile=profile,
+                compute=compute,
+                gpu=gpu,
+                allow_gpu=allow_gpu,
+                allow_weak_colab_isolation=effective_weak_colab,
+                k=k,
+                duration_seconds=duration_seconds,
+                review_reserve_seconds=review_reserve_seconds,
+                review_turn_seconds=review_turn_seconds,
+                rest_seconds=rest_seconds,
+                refresh=True,
+                gather_intel=True,
+                use_ai_strategy=not no_ai_strategy,
+                max_segments=max_segments,
+                budget=shared_budget,
+                _lock_held=True,
+            )
+    except LockHeldError as exc:
+        typer.echo(f"Already running: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except (BudgetExceededError, IsolationError) as exc:
+        typer.echo(f"Budget/isolation error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     candidate_info: dict[str, object] | None = None

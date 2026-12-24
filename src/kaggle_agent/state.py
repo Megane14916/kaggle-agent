@@ -293,6 +293,11 @@ class CompetitionPaths:
         return self.state / "submission.lock"
 
     @property
+    def budget_lock_file(self) -> Path:
+        """Short-lived mutex protecting budget.json read-modify-write across processes."""
+        return self.state / "budget.lock"
+
+    @property
     def intel_manifest_file(self) -> Path:
         return self.research_dir / "intel_manifest.json"
 
@@ -435,6 +440,41 @@ def submission_lock(paths: CompetitionPaths) -> Iterator[ProcessLock]:
     lock = ProcessLock(paths.submission_lock_file)
     with lock:
         yield lock
+
+
+@contextmanager
+def budget_lock(paths: CompetitionPaths) -> Iterator[None]:
+    """Serialize short `budget.json` read-modify-write operations without failing on contention."""
+    paths.budget_lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with paths.budget_lock_file.open("a+b") as handle:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        else:
+            import msvcrt
+            import time
+
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise LockHeldError(
+                            f"Timed out waiting for budget lock: {paths.budget_lock_file}"
+                        ) from None
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def request_stop(

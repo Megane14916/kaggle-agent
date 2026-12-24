@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 from kaggle_agent.adapters.colab import ColabAdapter
 from kaggle_agent.adapters.tracking import LoggedRun, MLflowTracker
+from kaggle_agent.budget import BudgetExceededError, check_persisted_cu_budget
 from kaggle_agent.evaluation.contract import (
     PredictionValidationError,
     ValidationContract,
@@ -267,7 +268,11 @@ class LocalEvaluator:
         colab_session: str | None = None,
         isolation_mode: IsolationMode = "auto",
         allow_unisolated_eval: bool = True,
+        allow_weak_colab_isolation: bool | None = None,
         docker_image: str = "python:3.12-slim",
+        max_session_cu: float | None = None,
+        max_competition_cu: float | None = None,
+        budget_session_id: str | None = None,
     ) -> None:
         self.paths = paths
         self.python_executable = python_executable or sys.executable
@@ -278,7 +283,16 @@ class LocalEvaluator:
         self.colab_session = colab_session
         self.isolation_mode = isolation_mode
         self.allow_unisolated_eval = allow_unisolated_eval
+        # Separate Colab weak-isolation flag from local sandbox requirement.
+        self.allow_weak_colab_isolation = (
+            allow_unisolated_eval
+            if allow_weak_colab_isolation is None
+            else allow_weak_colab_isolation
+        )
         self.docker_image = docker_image
+        self.max_session_cu = max_session_cu
+        self.max_competition_cu = max_competition_cu
+        self.budget_session_id = budget_session_id
 
     def run_experiment(
         self,
@@ -305,10 +319,11 @@ class LocalEvaluator:
             contract = load_validation_contract(self.paths)
             verify_contract_integrity(self.paths, contract)
             backend_name = "colab" if self.colab_adapter is not None else "local"
-            if backend_name == "colab" and not self.allow_unisolated_eval:
+            if backend_name == "colab" and not self.allow_weak_colab_isolation:
                 raise IsolationError(
                     "Colab execution runs as a single VM user (strong OS isolation unavailable) "
-                    "and allow_unisolated_eval=False forbids unisolated evaluation."
+                    "and allow_weak_colab_isolation=False forbids running on Colab. "
+                    "Enable allow_weak_colab_isolation=true or pass --allow-weak-colab-isolation."
                 )
             resolved_src = (
                 source_dir.resolve()
@@ -458,11 +473,13 @@ class LocalEvaluator:
                     remote_cache_dir = f"/content/kaggle_agent/{self.paths.slug}/cache"
                     remote_test_csv = f"{remote_cache_dir}/{contract.test_file}"
                     test_sha = sha256_file(test_path)
+                    sync_timeout = _remaining_or_raise(exp_deadline, exp_id, effective_budget_secs)
                     uploaded = self.colab_adapter.ensure_data_synced(
                         self.colab_session,
                         self.paths,
                         f"test_only:{test_sha}",
                         [(test_path, remote_test_csv)],
+                        timeout_seconds=sync_timeout,
                     )
                     record_event(
                         self.paths,
@@ -483,6 +500,19 @@ class LocalEvaluator:
             for fold_idx in range(contract.n_splits):
                 if is_stop_requested(self.paths):
                     raise ExperimentExecutionError("Stop requested during experiment folds.")
+                if (
+                    self.colab_adapter is not None
+                    and self.max_session_cu is not None
+                    and self.max_competition_cu is not None
+                ):
+                    cu_res = check_persisted_cu_budget(
+                        self.paths,
+                        expected_session_id=self.budget_session_id,
+                        max_session_cu=self.max_session_cu,
+                        max_competition_cu=self.max_competition_cu,
+                    )
+                    if not cu_res.get("ok", True):
+                        raise BudgetExceededError(str(cu_res.get("reason", "CU budget exceeded.")))
                 remaining_secs = _remaining_or_raise(exp_deadline, exp_id, effective_budget_secs)
                 train_mask = fold_col != fold_idx
                 valid_mask = fold_col == fold_idx

@@ -111,6 +111,13 @@ def _run_managed_process(
         terminate_process_group(proc.pid, expected_start_time=get_process_start_time(proc.pid))
         stdout, stderr = proc.communicate(timeout=10.0)
         return subprocess.CompletedProcess(argv, 124, stdout=stdout, stderr=stderr)
+    except BaseException:
+        terminate_process_group(proc.pid, expected_start_time=get_process_start_time(proc.pid))
+        try:
+            proc.communicate(timeout=5.0)
+        except Exception:
+            pass
+        raise
     finally:
         if pid_file is not None:
             pid_file.unlink(missing_ok=True)

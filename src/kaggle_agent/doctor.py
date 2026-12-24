@@ -86,15 +86,27 @@ def run_doctor(
 
     try:
         iso_plan = resolve_isolation(cfg.compute.isolation_mode, allow_unisolated=True)
-        checks["isolation"] = {
-            "ok": iso_plan.strong_isolation,
+        checks["isolation_local"] = {
+            "ok": iso_plan.strong_isolation or cfg.profiles.test.allow_unisolated_eval,
             "detail": (
-                f"level={iso_plan.level}, strong={iso_plan.strong_isolation}"
+                f"level={iso_plan.level}, strong={iso_plan.strong_isolation}, "
+                f"prod_allow_unisolated_local={cfg.profiles.prod.allow_unisolated_eval}, "
+                f"test_allow_unisolated_local={cfg.profiles.test.allow_unisolated_eval}"
                 + (f" ({iso_plan.warning})" if iso_plan.warning else "")
             ),
         }
     except IsolationError as exc:
-        checks["isolation"] = {"ok": False, "detail": str(exc)}
+        checks["isolation_local"] = {"ok": False, "detail": str(exc)}
+
+    checks["isolation_colab"] = {
+        "ok": cfg.profiles.prod.allow_weak_colab_isolation
+        or cfg.profiles.test.allow_weak_colab_isolation,
+        "detail": (
+            "level=colab_label_stripped_env, strong=False, "
+            f"prod_allow_weak_colab={cfg.profiles.prod.allow_weak_colab_isolation}, "
+            f"test_allow_weak_colab={cfg.profiles.test.allow_weak_colab_isolation}"
+        ),
+    }
 
     nv_adapter = NvidiaKaggleAdapter(skill_repo_path=cfg.research.nvidia_kaggle_path)
     nv_ready = nv_adapter.is_available() and nv_adapter.has_token()
@@ -122,6 +134,6 @@ def run_doctor(
         except ColabCliError as exc:
             checks["colab_usage"] = {"ok": False, "detail": str(exc)[:300]}
 
-    non_blocking = {"flame_chase", "nvidia_kaggle", "isolation"}
+    non_blocking = {"flame_chase", "nvidia_kaggle", "isolation_local", "isolation_colab"}
     overall_ok = all(entry["ok"] for key, entry in checks.items() if key not in non_blocking)
     return {"ok": overall_ok, "checks": checks}

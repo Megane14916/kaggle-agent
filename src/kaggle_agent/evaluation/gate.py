@@ -117,8 +117,13 @@ def prepare_gate_paths(
     max_experiment_minutes: int = 20,
     isolation_mode: str = "auto",
     allow_unisolated_eval: bool = True,
+    allow_weak_colab_isolation: bool | None = None,
     docker_image: str = "python:3.12-slim",
     enforce_invocation_budget: bool = False,
+    budget_session_id: str | None = None,
+    exploration_deadline_epoch: float | None = None,
+    max_session_cu: float | None = None,
+    max_competition_cu: float | None = None,
 ) -> GatePaths:
     """Create isolated gate control directory strictly outside the AI workspace."""
     resolved_gate = gate_dir.resolve()
@@ -164,8 +169,17 @@ def prepare_gate_paths(
             "timeout_seconds": float(max_experiment_minutes * 60),
             "isolation_mode": isolation_mode,
             "allow_unisolated_eval": allow_unisolated_eval,
+            "allow_weak_colab_isolation": (
+                allow_unisolated_eval
+                if allow_weak_colab_isolation is None
+                else allow_weak_colab_isolation
+            ),
             "docker_image": docker_image,
             "enforce_invocation_budget": enforce_invocation_budget,
+            "budget_session_id": budget_session_id,
+            "exploration_deadline_epoch": exploration_deadline_epoch,
+            "max_session_cu": max_session_cu,
+            "max_competition_cu": max_competition_cu,
         },
     )
     return gp
@@ -300,6 +314,12 @@ class KaggleGateState:
     ) -> dict[str, Any]:
         """Run isolated evaluation (Local or reused Colab VM), log MLflow, admit OOF, return CV."""
         from kaggle_agent.adapters.colab import ColabAdapter
+        from kaggle_agent.adapters.tracking import MLflowTracker
+        from kaggle_agent.budget import (
+            BudgetExceededError,
+            check_persisted_cu_budget,
+            load_budget_state,
+        )
         from kaggle_agent.evaluation.contract import sha256_file
         from kaggle_agent.evaluation.runner import DuplicateExperimentError, LocalEvaluator
         from kaggle_agent.state import is_stop_requested, record_event
@@ -311,30 +331,102 @@ class KaggleGateState:
         if status.get("closed") or status.get("exhausted"):
             raise OverflowError("turn closed or submission limit reached")
 
+        # Compute the tightest remaining deadline across experiment cap, outer exploration
+        # deadline, and active turn deadline BEFORE starting any training or Colab transfer.
+        now_epoch = time.time()
+        cap_candidates = [float(self.config.get("timeout_seconds", 1200.0))]
+        exp_dl = self.config.get("exploration_deadline_epoch")
+        if isinstance(exp_dl, (int, float)):
+            cap_candidates.append(float(exp_dl) - now_epoch)
+        turn_dl = status.get("deadline_epoch")
+        if isinstance(turn_dl, (int, float)):
+            cap_candidates.append(float(turn_dl) - now_epoch)
+        effective_timeout = min(cap_candidates)
+        if effective_timeout <= 0.0:
+            self._record_feedback(
+                {
+                    "status": "deadline_exceeded",
+                    "script_name": script_name,
+                    "error": "No remaining exploration time for a new experiment.",
+                }
+            )
+            raise OverflowError("exploration_deadline_exceeded")
+
         backend = self.config.get("backend", "local")
         colab_session = self.config.get("colab_session")
+        budget_session_id = self.config.get("budget_session_id")
+        max_session_cu = self.config.get("max_session_cu")
+        max_competition_cu = self.config.get("max_competition_cu")
         colab_adapter = None
         if backend == "colab" and colab_session:
             colab_adapter = ColabAdapter(
                 executable=self.config.get("colab_executable", "colab"),
                 auth=self.config.get("colab_auth", "adc"),
-                timeout_seconds=float(self.config.get("timeout_seconds", 1200.0)),
+                timeout_seconds=effective_timeout,
             )
+            # Check CU budget before EVERY experiment (throttle live `colab usage` to >=60s).
+            if max_session_cu is not None and max_competition_cu is not None:
+                persisted = load_budget_state(self.comp_paths)
+                last_poll = persisted.owned_vm_last_usage_poll_at or 0.0
+                cur_bal: float | None = None
+                cur_rate: float | None = None
+                polled = False
+                if (now_epoch - last_poll) >= 60.0:
+                    try:
+                        usage = colab_adapter.usage()
+                        cur_bal = usage.balance_cu
+                        cur_rate = usage.usage_rate_per_hr
+                        polled = True
+                    except Exception:
+                        pass
+                cu_res = check_persisted_cu_budget(
+                    self.comp_paths,
+                    expected_session_id=budget_session_id,
+                    max_session_cu=float(max_session_cu),
+                    max_competition_cu=float(max_competition_cu),
+                    current_balance=cur_bal,
+                    current_total_rate=cur_rate,
+                    polled_live=polled,
+                    now_epoch=now_epoch,
+                )
+                if not cu_res.get("ok", True):
+                    reason = str(cu_res.get("reason", "CU budget exceeded."))
+                    self._record_feedback(
+                        {
+                            "status": "budget_exceeded",
+                            "script_name": script_name,
+                            "error": reason,
+                        }
+                    )
+                    raise OverflowError(reason)
 
+        max_deadline_monotonic = time.monotonic() + effective_timeout
         evaluator = LocalEvaluator(
             self.comp_paths,
-            timeout_seconds=float(self.config.get("timeout_seconds", 1200.0)),
+            timeout_seconds=effective_timeout,
             colab_adapter=colab_adapter,
             colab_session=colab_session if colab_adapter is not None else None,
             isolation_mode=self.config.get("isolation_mode", "auto"),
             allow_unisolated_eval=bool(self.config.get("allow_unisolated_eval", True)),
+            allow_weak_colab_isolation=bool(
+                self.config.get(
+                    "allow_weak_colab_isolation",
+                    self.config.get("allow_unisolated_eval", True),
+                )
+            ),
             docker_image=self.config.get("docker_image", "python:3.12-slim"),
+            max_session_cu=float(max_session_cu) if max_session_cu is not None else None,
+            max_competition_cu=(
+                float(max_competition_cu) if max_competition_cu is not None else None
+            ),
+            budget_session_id=budget_session_id,
         )
         try:
             eval_result = evaluator.run_experiment(
                 script_path,
                 hypothesis=hypothesis or f"gate-submitted:{script_name}",
                 change_summary=change_summary,
+                max_deadline_monotonic=max_deadline_monotonic,
             )
         except DuplicateExperimentError as exc:
             self._record_feedback(
@@ -356,6 +448,15 @@ class KaggleGateState:
                 },
             )
             raise ValueError(str(exc)) from exc
+        except BudgetExceededError as exc:
+            self._record_feedback(
+                {
+                    "status": "budget_exceeded",
+                    "script_name": script_name,
+                    "error": str(exc)[:500],
+                }
+            )
+            raise OverflowError(str(exc)) from exc
         except Exception as exc:
             self._record_feedback(
                 {
@@ -368,10 +469,21 @@ class KaggleGateState:
 
         oof_path = self.comp_paths.sessions / "evaluations" / eval_result.experiment_id / "oof.csv"
         oof_hash = sha256_file(oof_path)
+        tracker = MLflowTracker(self.comp_paths) if self.comp_paths.mlflow_db.is_file() else None
         try:
             with self.lock:
                 pub = self.submit(oof_path, oof_hash)
         except Exception as exc:
+            if tracker is not None and eval_result.mlflow_run_id:
+                try:
+                    tracker.set_run_tag(
+                        eval_result.mlflow_run_id, "kaggle_agent.gate_status", "rejected"
+                    )
+                    tracker.set_run_tag(
+                        eval_result.mlflow_run_id, "kaggle_agent.gate_reason", str(exc)[:200]
+                    )
+                except Exception:
+                    pass
             record_event(
                 self.comp_paths,
                 "gate.rejected",
@@ -388,6 +500,13 @@ class KaggleGateState:
             )
             raise
 
+        if tracker is not None and eval_result.mlflow_run_id:
+            try:
+                tracker.set_run_tag(
+                    eval_result.mlflow_run_id, "kaggle_agent.gate_status", "accepted"
+                )
+            except Exception:
+                pass
         record_event(
             self.comp_paths,
             "gate.accepted",
@@ -555,26 +674,34 @@ def main() -> None:
             if getattr(base, "_ENFORCE_BUDGET", False):
                 role = "hma_review_turn" if limit == 0 else "hma_turn"
                 ok, info = try_consume_persisted_invocation(
-                    self.comp_paths, role=role, count=1
+                    self.comp_paths,
+                    role=role,
+                    count=1,
+                    expected_session_id=base._CONFIG.get("budget_session_id"),
                 )
                 if not ok:
+                    err = info.get("error") or "agent_invocation_budget_exceeded"
                     raise ValueError(
-                        f"agent_invocation_budget_exceeded: "
-                        f"used={info['used']}, limit={info['limit']}"
+                        f"{err}: used={info.get('used')}, limit={info.get('limit')}"
                     )
                 charged = True
             try:
                 return orig_open_turn(self, turn_id, limit, deadline)
             except Exception:
                 if charged:
-                    persisted = load_budget_state(self.comp_paths)
-                    persisted.active_session_invocations = max(
-                        0, persisted.active_session_invocations - 1
-                    )
-                    persisted.competition_agent_invocations = max(
-                        0, persisted.competition_agent_invocations - 1
-                    )
-                    save_budget_state(self.comp_paths, persisted)
+                    from kaggle_agent.budget import update_budget_state
+
+                    def _refund(persisted):
+                        expected = base._CONFIG.get("budget_session_id")
+                        if expected is None or persisted.active_session_id == expected:
+                            persisted.active_session_invocations = max(
+                                0, persisted.active_session_invocations - 1
+                            )
+                            persisted.competition_agent_invocations = max(
+                                0, persisted.competition_agent_invocations - 1
+                            )
+
+                    update_budget_state(self.comp_paths, _refund)
                 raise
 
     state_type.open_turn = guarded_open_turn

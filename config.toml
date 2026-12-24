@@ -15,6 +15,7 @@ codex_reasoning_effort = "low"
 allow_model_fallback = false
 allow_gpu = false
 allow_unisolated_eval = true
+allow_weak_colab_isolation = true
 max_agent_invocations = 6
 max_duration_minutes = 10
 
@@ -28,6 +29,9 @@ codex_reasoning_effort = "medium"
 allow_model_fallback = false
 allow_gpu = true
 allow_unisolated_eval = false
+# Set true (or pass --allow-weak-colab-isolation) only when you explicitly accept
+# Colab's single-VM-user constraint (validation labels stay local and are stripped).
+allow_weak_colab_isolation = false
 max_agent_invocations = 100
 max_duration_minutes = 360
 
