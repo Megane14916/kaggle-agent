@@ -136,7 +136,31 @@ uvx --python '>=3.13' hmz flows check /path/to/flame-chase:flame_chase \
   --backup none --json
 ```
 
-## 次のステップ（Phase 1）
+## ローカル CLI の使い方（初期実装）
 
-- ユーザー側で Kaggle 認証（`KAGGLE_API_TOKEN` 等）を WSL2 に設定する。
-- `pyproject.toml` / `config.toml` / `src/kaggle_agent/` を作成し、コンペ初期化・固定 CV 契約・ローカル評価・MLflow 記録・状態ファイル・ユニットテストを実装する。
+WSL2（`UV_PROJECT_ENVIRONMENT="$HOME/.venvs/kaggle-agent"`）で依存関係を同期し、初期化・評価契約・ローカル評価・状態確認を実行できます。
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/kaggle-agent"
+uv sync --python 3.12
+
+# コンペワークスペース初期化（URL または slug、データ取得を省略する場合は --skip-download）
+uv run --no-sync kaggle-agent init <slug-or-url>
+
+# 固定 CV 評価契約の作成（trusted/validation.json, trusted/folds.parquet）
+uv run --no-sync kaggle-agent contract <slug> \
+  --task-type regression --target SalePrice --id-column Id --metric rmse_log_price --n-splits 5
+
+# ローカル CPU での fold 別評価と MLflow 記録
+uv run --no-sync kaggle-agent evaluate <slug> --script competitions/<slug>/workspace/src/baseline.py
+
+# ローカル状態・上位実験の確認（AI 非起動）
+uv run --no-sync kaggle-agent status <slug>
+uv run --no-sync kaggle-agent experiments <slug> --top 10
+```
+
+## 次のステップ
+
+- Colab 実行基盤アダプターと Humanize (`hmz` / `flame-chase`) fixed-k 評価ゲートの統合。
+- 実コンペでのデータ取得（規約同意済みコンペ）・ベースライン・評価ゲート疎通確認。

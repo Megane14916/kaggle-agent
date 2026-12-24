@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Competition data, tracking DBs, artifacts, and secrets
+competitions/
+.env
+.env.*
+*.key
+kaggle.json
+mlflow.db
+mlruns/
+mlartifacts/
+
+# OS / editor
+.DS_Store
+Thumbs.db

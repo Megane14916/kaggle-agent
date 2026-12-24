@@ -1,0 +1,47 @@
+[paths]
+competitions_dir = "competitions"
+
+[agents]
+strategist = "agy"
+first = "agy"
+second = "agy"
+
+[profiles.test]
+# Verified via `agy models` on WSL2 (2026-12-24).
+agy_model = "gemini-4-hydrogen-low"
+agy_secondary_model = "gemini-helium-low"
+codex_model = "gpt-5.4-mini"
+codex_reasoning_effort = "low"
+allow_model_fallback = false
+max_agent_invocations = 6
+max_duration_minutes = 10
+
+[hma]
+mode = "fixed_k"
+experiments_per_turn = 5
+segment_minutes = 60
+
+[compute]
+provider = "colab"
+gpu = "L4"
+stop_on_exit = true
+max_session_cu = 15
+max_competition_cu = 100
+
+[execution]
+default_duration_minutes = 60
+finalize_reserve_minutes = 10
+max_experiment_minutes = 20
+
+[research]
+max_public_notebooks = 10
+max_discussions = 20
+stagnation_experiments = 10
+
+[evaluation]
+seed = 42
+default_n_splits = 5
+
+[submission]
+auto_submit = false
+max_submissions_per_session = 1
