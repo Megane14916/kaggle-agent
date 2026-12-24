@@ -1,0 +1,348 @@
+"""Submission candidate generation, strict audit, dedup ledger, and approval flow (§12)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from kaggle_agent.adapters.kaggle import KaggleAdapter, KaggleCliError
+from kaggle_agent.evaluation.contract import (
+    ValidationContract,
+    load_validation_contract,
+    sha256_file,
+)
+from kaggle_agent.evaluation.metrics import get_metric
+from kaggle_agent.state import (
+    CompetitionPaths,
+    append_jsonl,
+    load_pipeline_state,
+    read_jsonl,
+    record_event,
+    utc_now_iso,
+)
+
+
+class SubmissionError(RuntimeError):
+    """Raised when submission generation, audit, approval, or quota checks fail."""
+
+
+class DuplicateSubmissionError(SubmissionError):
+    """Raised when an identical candidate hash was already submitted or is pending."""
+
+
+@dataclass(frozen=True)
+class SubmissionAuditResult:
+    valid: bool
+    errors: list[str]
+    sha256: str | None
+    row_count: int
+    columns: list[str]
+
+
+def _normalize_id_frame(df: pd.DataFrame, id_columns: list[str]) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    for col in id_columns:
+        out[col] = df[col].astype(str)
+    return out
+
+
+def audit_submission_csv(
+    candidate_path: Path,
+    sample_path: Path,
+    contract: ValidationContract,
+) -> SubmissionAuditResult:
+    """Strictly audit a submission CSV against sample_submission.csv and validation contract."""
+    errors: list[str] = []
+    if candidate_path.is_symlink() or not candidate_path.is_file():
+        return SubmissionAuditResult(False, ["candidate file missing or symlink"], None, 0, [])
+    if not sample_path.is_file():
+        return SubmissionAuditResult(False, ["sample submission file missing"], None, 0, [])
+
+    sample_df = pd.read_csv(sample_path)
+    cand_df = pd.read_csv(candidate_path)
+    cols = list(cand_df.columns)
+    expected_cols = list(sample_df.columns)
+    if cols != expected_cols:
+        errors.append(f"column mismatch: expected {expected_cols}, got {cols}")
+    if len(cand_df) != len(sample_df):
+        errors.append(f"row count mismatch: expected {len(sample_df)}, got {len(cand_df)}")
+
+    id_cols = contract.id_columns
+    pred_cols = [c for c in expected_cols if c not in id_cols]
+    if not pred_cols:
+        errors.append("sample submission has no prediction columns")
+
+    if all(c in cand_df.columns for c in id_cols) and all(c in sample_df.columns for c in id_cols):
+        if cand_df[id_cols].isna().any().any():
+            errors.append("ID columns contain missing values")
+        elif cand_df.duplicated(subset=id_cols).any():
+            errors.append("duplicate ID rows detected")
+        elif len(cand_df) == len(sample_df):
+            a = _normalize_id_frame(cand_df, id_cols).reset_index(drop=True)
+            b = _normalize_id_frame(sample_df, id_cols).reset_index(drop=True)
+            if not a.equals(b):
+                errors.append("ID values or row order do not match sample submission")
+
+    metric_spec = get_metric(contract.metric)
+    for pcol in pred_cols:
+        if pcol not in cand_df.columns:
+            continue
+        series = cand_df[pcol]
+        if series.isna().any():
+            errors.append(f"prediction column {pcol!r} contains missing values")
+            continue
+        if pd.api.types.is_bool_dtype(series):
+            errors.append(f"prediction column {pcol!r} must be numeric, not bool")
+            continue
+        try:
+            vals = series.to_numpy(dtype=np.float64, na_value=np.nan)
+        except (TypeError, ValueError):
+            errors.append(f"prediction column {pcol!r} is not numeric")
+            continue
+        if not np.all(np.isfinite(vals)):
+            errors.append(f"prediction column {pcol!r} contains NaN or Inf")
+            continue
+        if metric_spec.requires_probability and (np.any(vals < 0.0) or np.any(vals > 1.0)):
+            errors.append(f"prediction column {pcol!r} has values outside [0, 1]")
+        if metric_spec.requires_non_negative and np.any(vals < 0.0):
+            errors.append(f"prediction column {pcol!r} has negative values")
+
+    digest = sha256_file(candidate_path) if not errors else sha256_file(candidate_path)
+    return SubmissionAuditResult(
+        valid=len(errors) == 0,
+        errors=errors,
+        sha256=digest,
+        row_count=len(cand_df),
+        columns=cols,
+    )
+
+
+def build_submission_candidate(
+    paths: CompetitionPaths,
+    experiment_id: str | None = None,
+) -> tuple[str, Path, SubmissionAuditResult]:
+    """Generate and audit a submission CSV from a committed experiment's `test_preds.csv`."""
+    contract = load_validation_contract(paths)
+    state = load_pipeline_state(paths)
+    target_exp = experiment_id or state.best_experiment_id
+    if not target_exp:
+        raise SubmissionError("No candidate experiment ID specified and no best experiment found.")
+    if not contract.sample_submission_file:
+        raise SubmissionError("Validation contract does not specify a sample_submission_file.")
+
+    sample_path = paths.data / contract.sample_submission_file
+    eval_dir = paths.sessions / "evaluations" / target_exp
+    test_preds_path = eval_dir / "test_preds.csv"
+    if not test_preds_path.is_file():
+        raise SubmissionError(f"test_preds.csv not found for {target_exp}: {test_preds_path}")
+
+    sample_df = pd.read_csv(sample_path)
+    pred_cols = [c for c in sample_df.columns if c not in contract.id_columns]
+    if len(pred_cols) != 1:
+        raise SubmissionError(
+            f"Automatic mapping supports single prediction column, got {pred_cols}."
+        )
+    target_pred_col = pred_cols[0]
+
+    preds_df = pd.read_csv(test_preds_path)
+    out_df = preds_df[contract.id_columns].copy()
+    out_df[target_pred_col] = preds_df[contract.prediction_column]
+    out_df = out_df[list(sample_df.columns)]
+
+    cand_dir = paths.sessions / "candidates"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cand_dir / f"{target_exp}_submission.csv"
+    out_df.to_csv(out_path, index=False)
+
+    audit = audit_submission_csv(out_path, sample_path, contract)
+    record_event(
+        paths,
+        "submission.candidate_audited",
+        experiment_id=target_exp,
+        details={
+            "path": str(out_path),
+            "valid": audit.valid,
+            "sha256": audit.sha256,
+            "errors": audit.errors,
+        },
+    )
+    return target_exp, out_path, audit
+
+
+def _known_hashes(paths: CompetitionPaths) -> dict[str, dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
+    for row in read_jsonl(paths.submissions_file):
+        digest = row.get("candidate_sha256")
+        if isinstance(digest, str) and digest:
+            seen[digest] = row
+    return seen
+
+
+def submit_candidate(
+    paths: CompetitionPaths,
+    *,
+    experiment_id: str | None = None,
+    approve: bool = False,
+    message: str | None = None,
+    kaggle_adapter: KaggleAdapter | None = None,
+    max_submissions_per_session: int = 1,
+) -> dict[str, Any]:
+    """Audit and (only with explicit `approve=True`) submit a candidate CSV to Kaggle."""
+    target_exp, cand_path, audit = build_submission_candidate(paths, experiment_id)
+    if not audit.valid or not audit.sha256:
+        raise SubmissionError(f"Submission audit failed for {target_exp}: {audit.errors}")
+
+    known = _known_hashes(paths)
+    if audit.sha256 in known:
+        prev_status = known[audit.sha256].get("status", "UNKNOWN")
+        raise DuplicateSubmissionError(
+            f"Candidate {target_exp} (sha256={audit.sha256[:12]}) already exists in ledger "
+            f"with status={prev_status!r}."
+        )
+
+    sub_message = (message or f"kaggle-agent {target_exp} ({audit.sha256[:10]})").strip()
+    if not approve:
+        return {
+            "status": "APPROVAL_REQUIRED",
+            "submitted": False,
+            "experiment_id": target_exp,
+            "candidate_path": str(cand_path),
+            "candidate_sha256": audit.sha256,
+            "row_count": audit.row_count,
+            "message": sub_message,
+        }
+
+    if max_submissions_per_session < 1:
+        raise SubmissionError("max_submissions_per_session must be >= 1.")
+
+    adapter = kaggle_adapter or KaggleAdapter()
+    try:
+        limits = adapter.submission_limits(paths.slug)
+    except KaggleCliError as exc:
+        raise SubmissionError(f"Could not verify submission quota before submit: {exc}") from exc
+
+    allowed_now = limits.get("numAllowedNow")
+    if isinstance(allowed_now, int) and allowed_now <= 0:
+        raise SubmissionError("Daily submission quota is exhausted (numAllowedNow=0).")
+
+    # Record intent BEFORE sending to Kaggle so lost responses never trigger blind resubmits.
+    append_jsonl(
+        paths.submissions_file,
+        {
+            "timestamp": utc_now_iso(),
+            "experiment_id": target_exp,
+            "candidate_path": str(cand_path),
+            "candidate_sha256": audit.sha256,
+            "message": sub_message,
+            "status": "PENDING_REQUEST",
+        },
+    )
+    record_event(
+        paths,
+        "submission.requested",
+        experiment_id=target_exp,
+        details={"candidate_sha256": audit.sha256, "message": sub_message},
+    )
+
+    try:
+        cli_output = adapter.submit(paths.slug, cand_path, sub_message)
+    except KaggleCliError as exc:
+        append_jsonl(
+            paths.submissions_file,
+            {
+                "timestamp": utc_now_iso(),
+                "experiment_id": target_exp,
+                "candidate_path": str(cand_path),
+                "candidate_sha256": audit.sha256,
+                "message": sub_message,
+                "status": "PENDING_RECONCILE",
+                "error": str(exc)[:500],
+            },
+        )
+        record_event(
+            paths,
+            "submission.unconfirmed",
+            experiment_id=target_exp,
+            details={"candidate_sha256": audit.sha256, "error": str(exc)[:300]},
+        )
+        raise SubmissionError(
+            "Submission response was unconfirmed. Reconcile against Kaggle history before "
+            f"retrying. Detail: {exc}"
+        ) from exc
+
+    append_jsonl(
+        paths.submissions_file,
+        {
+            "timestamp": utc_now_iso(),
+            "experiment_id": target_exp,
+            "candidate_path": str(cand_path),
+            "candidate_sha256": audit.sha256,
+            "message": sub_message,
+            "status": "PENDING",
+            "cli_response": cli_output[:500],
+        },
+    )
+    record_event(
+        paths,
+        "submission.submitted",
+        experiment_id=target_exp,
+        details={"candidate_sha256": audit.sha256},
+    )
+    return {
+        "status": "PENDING",
+        "submitted": True,
+        "experiment_id": target_exp,
+        "candidate_path": str(cand_path),
+        "candidate_sha256": audit.sha256,
+        "message": sub_message,
+        "cli_response": cli_output,
+    }
+
+
+def reconcile_submissions(
+    paths: CompetitionPaths,
+    *,
+    kaggle_adapter: KaggleAdapter | None = None,
+) -> dict[str, Any]:
+    """Match local submission ledger entries with official Kaggle submission history."""
+    adapter = kaggle_adapter or KaggleAdapter()
+    remote_rows = adapter.submissions(paths.slug)
+    local_rows = read_jsonl(paths.submissions_file)
+    latest_by_hash: dict[str, dict[str, Any]] = {}
+    for row in local_rows:
+        digest = row.get("candidate_sha256")
+        if isinstance(digest, str):
+            latest_by_hash[digest] = row
+
+    reconciled: list[dict[str, Any]] = []
+    for digest, row in latest_by_hash.items():
+        if row.get("status") not in {"PENDING_REQUEST", "PENDING_RECONCILE", "PENDING"}:
+            continue
+        msg = str(row.get("message", ""))
+        matched = next(
+            (r for r in remote_rows if msg and msg in str(r.get("description", ""))),
+            None,
+        )
+        if matched is not None:
+            public_score = matched.get("publicScore")
+            remote_status = str(matched.get("status", "pending")).upper()
+            new_row = {
+                "timestamp": utc_now_iso(),
+                "experiment_id": row.get("experiment_id"),
+                "candidate_sha256": digest,
+                "message": msg,
+                "status": remote_status,
+                "remote_ref": matched.get("ref"),
+                "public_score": public_score,
+            }
+            append_jsonl(paths.submissions_file, new_row)
+            reconciled.append(new_row)
+
+    return {
+        "remote_count": len(remote_rows),
+        "reconciled": reconciled,
+    }

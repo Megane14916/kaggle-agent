@@ -171,3 +171,16 @@ class KaggleAdapter:
             ["competitions", "leaderboard", slug, "--show", "--page-size", str(page_size)]
         )
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    def submit(self, slug_or_url: str, file_path: Path, message: str) -> str:
+        """Submit a pre-audited CSV file to Kaggle. Caller must enforce explicit approval."""
+        slug = normalize_slug(slug_or_url)
+        if file_path.is_symlink() or not file_path.is_file():
+            raise KaggleCliError(f"Submission file must be a regular file: {file_path}")
+        if not message.strip():
+            raise ValueError("Submission message must not be empty.")
+        proc = self._run(
+            ["competitions", "submit", slug, "-f", str(file_path), "-m", message.strip()],
+            timeout=120.0,
+        )
+        return (proc.stdout or proc.stderr or "").strip()

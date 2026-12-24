@@ -161,6 +161,16 @@ uv run --no-sync kaggle-agent status <slug> --refresh
 uv run --no-sync kaggle-agent experiments <slug> --top 10
 uv run --no-sync kaggle-agent colab-status
 
+# 環境診断・レポート生成・新規一括実行（提出は承認必須）・承認付き提出 / 履歴照合
+uv run --no-sync kaggle-agent doctor --flame-chase /path/to/flame-chase --check-colab
+uv run --no-sync kaggle-agent report <slug> --top 10
+uv run --no-sync kaggle-agent run <slug-or-url> \
+  --task-type regression --target SalePrice --id-column Id --metric rmse_log_price \
+  --profile test --compute cpu --k 1 --flame-chase /path/to/flame-chase
+uv run --no-sync kaggle-agent submit <slug> --candidate exp-00001          # 監査ドライランのみ（送信しない）
+uv run --no-sync kaggle-agent submit <slug> --candidate exp-00001 --approve # 明示承認して送信
+uv run --no-sync kaggle-agent submit <slug> --reconcile                     # 提出履歴と照合
+
 # 戦略計画の更新（agy headless + JSON Schema 検証）、整合性修復、安全停止、再開
 uv run --no-sync kaggle-agent plan <slug> --profile test --max-segment-minutes 10
 uv run --no-sync kaggle-agent reconcile <slug>
@@ -197,6 +207,12 @@ uv run --no-sync kaggle-agent explore <slug> \
 - `plan --profile test`: 実 `agy`（`gemini-4-hydrogen-low`, `--sandbox`, `--json-schema`）から `evidence_refs: ["exp-00001"]` を含む構造化戦略計画を取得し `STRATEGY.md` / `state/latest_plan.json` を更新。
 - `stop` → `resume`: `PAUSED` チェックポイント（Git `ff76cd7`）後に新規 HMA `fixed_k` 区間（`hma-2e3318da`）を開始し、`exp-00001` を重複実行せず `exp-00002`（`rmse_log_price: 0.151444`, MLflow `COMMITTED`, `git_commit: ff76cd7...`）へ継続、終了後 `PAUSED` チェックポイント（Git `3b6d4f6`）を保存。
 
+### 提出監査・診断・レポートの検証実績
+
+- `doctor --check-colab`: Python `3.12.16` / `git` / `uv` / `uvx` / `agy 1.6.4` / `Kaggle CLI 2.2.6` / `colab 0.8.0` / 書き込み権限 / `flame-chase` / 安全ポリシー（`auto_submit=False`, `test.allow_model_fallback=False`） / Colab 残高（`199.99 CU`, `active_sessions=[]`）の全 11 項目が `ok: true`。
+- `submit`（`--approve` なし）: 実 `house-prices` の `sample_submission.csv`（1459 行）に対して厳密監査を通過し、SHA-256 付きで `status: "APPROVAL_REQUIRED", submitted: false` を返却（承認なし提出・重複送信・通信断後の盲目再送を防止）。
+- `report`: MLflow 正本・制御状態・提出履歴から日本語 Markdown レポートを生成。
+
 ## 次のステップ
 
-- 提出候補選定・重複防止・承認付き提出・提出履歴照合、`report` / `doctor` コマンド、異常系テストの整備。
+- 練習コンペおよび規約適合の開催中メダル対象コンペで、単一エージェント・HMA・戦略/記憶層付き HMA の同一予算比較評価を実施する。

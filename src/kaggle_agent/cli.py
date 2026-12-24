@@ -14,6 +14,7 @@ from kaggle_agent.adapters.colab import ColabAdapter
 from kaggle_agent.adapters.humanize import HumanizeAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.config import load_config, normalize_slug
+from kaggle_agent.doctor import run_doctor
 from kaggle_agent.evaluation.contract import (
     create_validation_contract,
     format_contract_summary,
@@ -39,6 +40,7 @@ from kaggle_agent.prepare import (
     ContractOptions,
     initialize_competition,
 )
+from kaggle_agent.report import generate_report_md
 from kaggle_agent.state import (
     CompetitionPaths,
     latest_experiment_statuses,
@@ -48,6 +50,13 @@ from kaggle_agent.state import (
     save_pipeline_state,
 )
 from kaggle_agent.strategy import generate_strategy_plan
+from kaggle_agent.submission import (
+    DuplicateSubmissionError,
+    SubmissionError,
+    build_submission_candidate,
+    reconcile_submissions,
+    submit_candidate,
+)
 
 app = typer.Typer(
     name="kaggle-agent",
@@ -650,6 +659,234 @@ def cmd_resume(
                 "turns": summary.hma_result.turns,
                 "models_seen": summary.hma_result.models_seen,
                 "sessions_seen": summary.hma_result.sessions_seen,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@app.command("doctor")
+def cmd_doctor(
+    flame_chase_path: Annotated[
+        Path | None, typer.Option("--flame-chase", help="Path to local flame-chase checkout.")
+    ] = None,
+    check_colab: Annotated[
+        bool, typer.Option("--check-colab", help="Also query Colab CU balance and active VMs.")
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Check installed tools, versions, write permissions, and safety configuration."""
+    cfg = load_config(config)
+    report = run_doctor(cfg, flame_chase_path=flame_chase_path, check_colab_usage=check_colab)
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    if not report["ok"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("report")
+def cmd_report(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    top: Annotated[int, typer.Option("--top", min=1, help="Top N experiments to include.")] = 10,
+    output: Annotated[
+        Path | None, typer.Option("--output", help="Optional path to write the Markdown report.")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Generate a Japanese Markdown competition report from MLflow and local state."""
+    paths, _ = _resolve_paths(slug_or_url, config)
+    if not paths.pipeline_file.is_file():
+        typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
+        raise typer.Exit(code=1)
+    md = generate_report_md(paths, top_n=top)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(md, encoding="utf-8")
+        typer.echo(f"Report written to {output}")
+    else:
+        typer.echo(md)
+
+
+@app.command("submit")
+def cmd_submit(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    candidate: Annotated[
+        str | None, typer.Option("--candidate", help="Experiment ID (defaults to best CV).")
+    ] = None,
+    approve: Annotated[
+        bool,
+        typer.Option("--approve", help="Explicit approval to submit the audited CSV to Kaggle."),
+    ] = False,
+    message: Annotated[
+        str | None, typer.Option("--message", "-m", help="Submission description message.")
+    ] = None,
+    reconcile: Annotated[
+        bool, typer.Option("--reconcile", help="Reconcile pending local entries with Kaggle.")
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Audit and (only with --approve) submit a candidate CSV to Kaggle."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if not paths.pipeline_file.is_file():
+        typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
+        raise typer.Exit(code=1)
+
+    if reconcile:
+        result = reconcile_submissions(paths)
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    try:
+        result = submit_candidate(
+            paths,
+            experiment_id=candidate,
+            approve=approve,
+            message=message,
+            max_submissions_per_session=cfg.submission.max_submissions_per_session,
+        )
+    except (SubmissionError, DuplicateSubmissionError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@app.command("run")
+def cmd_run(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    task_type: Annotated[
+        TaskType | None, typer.Option("--task-type", help="regression|binary|multiclass")
+    ] = None,
+    target: Annotated[str | None, typer.Option("--target", help="Target column name.")] = None,
+    id_column: Annotated[
+        list[str] | None, typer.Option("--id-column", help="ID column name (repeatable).")
+    ] = None,
+    metric: Annotated[str | None, typer.Option("--metric", help="Trusted metric name.")] = None,
+    n_splits: Annotated[int | None, typer.Option("--n-splits", help="CV folds.")] = None,
+    seed: Annotated[int | None, typer.Option("--seed", help="CV split seed.")] = None,
+    flame_chase_path: Annotated[
+        Path | None, typer.Option("--flame-chase", help="Path to local flame-chase checkout.")
+    ] = None,
+    profile: Annotated[
+        Literal["test", "prod"], typer.Option("--profile", help="Model budget profile.")
+    ] = "test",
+    compute: Annotated[
+        Literal["local", "cpu", "colab"],
+        typer.Option("--compute", help="Execution backend: local, cpu, or colab (GPU)."),
+    ] = "cpu",
+    gpu: Annotated[str | None, typer.Option("--gpu", help="Explicit Colab GPU.")] = None,
+    k: Annotated[int | None, typer.Option("--k", min=1, help="Experiments per HMA turn.")] = None,
+    duration_seconds: Annotated[
+        int, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
+    ] = 300,
+    review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
+    review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
+    rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
+    no_ai_strategy: Annotated[
+        bool, typer.Option("--no-ai-strategy", help="Skip headless agy calls for plan/knowledge.")
+    ] = False,
+    skip_download: Annotated[
+        bool, typer.Option("--skip-download", help="Skip downloading competition data.")
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Initialize a new competition and run to an audited submission candidate (never submits)."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if paths.pipeline_file.is_file():
+        typer.echo(
+            f"Competition {paths.slug!r} is already initialized. "
+            f"Use `kaggle-agent resume {paths.slug}` to continue without wiping history.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    contract_opts: ContractOptions | None = None
+    if any(v is not None for v in (task_type, target, metric, id_column)):
+        if not (task_type and target and metric and id_column):
+            typer.echo(
+                "Error: --task-type, --target, --metric, and --id-column "
+                "must all be provided together.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        contract_opts = ContractOptions(
+            task_type=task_type,
+            target=target,
+            id_columns=list(id_column),
+            metric=metric,
+            n_splits=n_splits if n_splits is not None else cfg.evaluation.default_n_splits,
+            seed=seed if seed is not None else cfg.evaluation.seed,
+        )
+
+    paths, _, contract = initialize_competition(
+        slug_or_url,
+        config=cfg,
+        download_data=not skip_download,
+        fetch_metadata=True,
+        contract_options=contract_opts,
+    )
+    if contract is None:
+        typer.echo(
+            json.dumps(
+                {
+                    "slug": paths.slug,
+                    "status": "INITIALIZED_NEEDS_CONTRACT",
+                    "next_step": f"kaggle-agent contract {paths.slug} --task-type ... --target ...",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    fc_path = flame_chase_path or cfg.hma.flame_chase_path
+    if fc_path is None:
+        typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
+        raise typer.Exit(code=2)
+    ka_exe = Path(sys.executable).parent / "kaggle-agent"
+    ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
+
+    summary = run_resume_segment(
+        paths,
+        cfg=cfg,
+        flame_chase_path=fc_path,
+        eval_cmd_executable=ka_cmd,
+        config_path=config,
+        profile=profile,
+        compute=compute,
+        gpu=gpu,
+        k=k,
+        duration_seconds=duration_seconds,
+        review_reserve_seconds=review_reserve_seconds,
+        review_turn_seconds=review_turn_seconds,
+        rest_seconds=rest_seconds,
+        refresh=True,
+        use_ai_strategy=not no_ai_strategy,
+    )
+
+    candidate_info: dict[str, object] | None = None
+    state = load_pipeline_state(paths)
+    if state.best_experiment_id and contract.sample_submission_file:
+        exp_id, cand_path, audit = build_submission_candidate(paths, state.best_experiment_id)
+        candidate_info = {
+            "experiment_id": exp_id,
+            "candidate_path": str(cand_path),
+            "valid": audit.valid,
+            "sha256": audit.sha256,
+            "submitted": False,
+        }
+
+    typer.echo(
+        json.dumps(
+            {
+                "slug": paths.slug,
+                "session_id": summary.session_id,
+                "status": summary.hma_result.status,
+                "accepted": summary.hma_result.accepted,
+                "best_experiment_id": state.best_experiment_id,
+                "best_score": state.best_score,
+                "candidate": candidate_info,
             },
             ensure_ascii=False,
             indent=2,
