@@ -112,6 +112,7 @@ def prepare_gate_paths(
     host: str = "127.0.0.1",
     backend: str = "local",
     colab_session: str | None = None,
+    colab_gpu: str | None = None,
     colab_executable: str = "colab",
     colab_auth: str = "adc",
     max_experiment_minutes: int = 20,
@@ -164,6 +165,7 @@ def prepare_gate_paths(
             "submission_limit": None,
             "backend": backend,
             "colab_session": colab_session,
+            "colab_gpu": colab_gpu,
             "colab_executable": colab_executable,
             "colab_auth": colab_auth,
             "timeout_seconds": float(max_experiment_minutes * 60),
@@ -310,6 +312,102 @@ class KaggleGateState:
         payload = {"timestamp": utc_now_iso(), **entry}
         append_jsonl(self.feedback_file, payload)
         return payload
+
+    def _try_reprovision_colab(
+        self,
+        *,
+        dead_session: str,
+        colab_adapter: Any,
+        max_session_cu: float | None,
+        max_competition_cu: float | None,
+        budget_session_id: str | None,
+    ) -> str | None:
+        """Replace an expired Colab VM once (within existing GPU/CU/stop policies)."""
+        import uuid as _uuid
+
+        from kaggle_agent.budget import (
+            BudgetState,
+            check_persisted_cu_budget,
+            estimate_cu_rate,
+            load_budget_state,
+            recover_orphan_vm_cu,
+            update_budget_state,
+        )
+        from kaggle_agent.state import (
+            is_stop_requested,
+            load_pipeline_state,
+            record_event,
+            save_pipeline_state,
+        )
+
+        if is_stop_requested(self.comp_paths):
+            return None
+
+        # Clear dead session ownership and stop phantom CU accrual immediately.
+        recover_orphan_vm_cu(self.comp_paths, clear_ownership=True)
+        pstate = load_pipeline_state(self.comp_paths)
+        if pstate.owned_colab_session == dead_session:
+            pstate.owned_colab_session = None
+            save_pipeline_state(self.comp_paths, pstate)
+
+        if max_session_cu is not None and max_competition_cu is not None:
+            cu_res = check_persisted_cu_budget(
+                self.comp_paths,
+                expected_session_id=budget_session_id,
+                max_session_cu=float(max_session_cu),
+                max_competition_cu=float(max_competition_cu),
+            )
+            if not cu_res.get("ok", True):
+                return None
+
+        persisted_gpu = load_budget_state(self.comp_paths).owned_vm_gpu
+        gpu = self.config.get("colab_gpu") or persisted_gpu or "CPU"
+        bal_before: float | None = None
+        base_rate = 0.0
+        try:
+            u_before = colab_adapter.usage()
+            bal_before = u_before.balance_cu
+            base_rate = float(u_before.usage_rate_per_hr or 0.0)
+        except Exception:
+            pass
+
+        new_session = f"ka-{self.comp_paths.slug[:20]}-{_uuid.uuid4().hex[:6]}"
+        colab_adapter.provision(new_session, gpu=gpu, paths=self.comp_paths)
+
+        rate_after: float | None = None
+        bal_after: float | None = bal_before
+        try:
+            u_after = colab_adapter.usage()
+            rate_after = u_after.usage_rate_per_hr
+            if u_after.balance_cu is not None:
+                bal_after = u_after.balance_cu
+        except Exception:
+            pass
+        vm_rate = (
+            float(rate_after - base_rate)
+            if (rate_after is not None and rate_after > base_rate)
+            else estimate_cu_rate(gpu)
+        )
+        now_ts = time.time()
+
+        def _record(b: BudgetState) -> None:
+            b.owned_vm_session = new_session
+            b.owned_vm_gpu = gpu
+            b.owned_vm_started_at = now_ts
+            b.owned_vm_last_accounted_at = now_ts
+            b.owned_vm_last_usage_poll_at = now_ts
+            b.owned_vm_rate_cu_per_hr = vm_rate
+            b.owned_vm_base_rate_cu_per_hr = base_rate
+            b.owned_vm_last_balance_cu = bal_after
+
+        update_budget_state(self.comp_paths, _record)
+        self.config["colab_session"] = new_session
+        record_event(
+            self.comp_paths,
+            "colab.reprovisioned",
+            details={"old_session": dead_session, "new_session": new_session, "gpu": gpu},
+        )
+        return new_session
 
     def evaluate_and_submit(
         self,
@@ -465,14 +563,75 @@ class KaggleGateState:
             )
             raise OverflowError(str(exc)) from exc
         except Exception as exc:
-            self._record_feedback(
-                {
-                    "status": "failed",
-                    "script_name": script_name,
-                    "error": str(exc)[:500],
-                }
-            )
-            raise
+            from kaggle_agent.adapters.colab import is_session_not_found_error
+
+            reprovisioned = False
+            if (
+                colab_adapter is not None
+                and colab_session
+                and is_session_not_found_error(exc)
+                and (max_deadline_monotonic - time.monotonic()) >= 60.0
+                and not is_stop_requested(self.comp_paths)
+            ):
+                try:
+                    new_session = self._try_reprovision_colab(
+                        dead_session=colab_session,
+                        colab_adapter=colab_adapter,
+                        max_session_cu=(
+                            float(max_session_cu) if max_session_cu is not None else None
+                        ),
+                        max_competition_cu=(
+                            float(max_competition_cu) if max_competition_cu is not None else None
+                        ),
+                        budget_session_id=budget_session_id,
+                    )
+                    if new_session is not None:
+                        reprovisioned = True
+                        retry_rem = max(0.0, max_deadline_monotonic - time.monotonic())
+                        retry_eval = LocalEvaluator(
+                            self.comp_paths,
+                            timeout_seconds=retry_rem,
+                            colab_adapter=colab_adapter,
+                            colab_session=new_session,
+                            isolation_mode=self.config.get("isolation_mode", "auto"),
+                            allow_unisolated_eval=bool(
+                                self.config.get("allow_unisolated_eval", True)
+                            ),
+                            allow_weak_colab_isolation=bool(
+                                self.config.get(
+                                    "allow_weak_colab_isolation",
+                                    self.config.get("allow_unisolated_eval", True),
+                                )
+                            ),
+                            docker_image=self.config.get("docker_image", "python:3.12-slim"),
+                            max_session_cu=(
+                                float(max_session_cu) if max_session_cu is not None else None
+                            ),
+                            max_competition_cu=(
+                                float(max_competition_cu)
+                                if max_competition_cu is not None
+                                else None
+                            ),
+                            budget_session_id=budget_session_id,
+                        )
+                        eval_result = retry_eval.run_experiment(
+                            script_path,
+                            hypothesis=hypothesis or f"gate-submitted:{script_name}",
+                            change_summary=change_summary,
+                            max_deadline_monotonic=max_deadline_monotonic,
+                        )
+                except Exception as retry_exc:
+                    exc = retry_exc
+                    reprovisioned = False
+            if not reprovisioned:
+                self._record_feedback(
+                    {
+                        "status": "failed",
+                        "script_name": script_name,
+                        "error": str(exc)[:500],
+                    }
+                )
+                raise
 
         oof_path = self.comp_paths.sessions / "evaluations" / eval_result.experiment_id / "oof.csv"
         oof_hash = sha256_file(oof_path)

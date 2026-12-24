@@ -588,6 +588,7 @@ def _execute_hma_segment(
         port=port,
         backend="colab" if owned_session is not None else "local",
         colab_session=owned_session,
+        colab_gpu=selected_gpu if owned_session is not None else None,
         colab_executable=cfg.compute.colab_executable,
         colab_auth=cfg.compute.colab_auth,
         max_experiment_minutes=cfg.execution.max_experiment_minutes,
@@ -1037,6 +1038,11 @@ def run_resume_segment(
                     break
 
                 segments_completed += 1
+                # Sync active Colab session in case GateServer auto-reprovisioned an expired VM.
+                if compute == "colab":
+                    synced_vm = load_pipeline_state(paths).owned_colab_session
+                    if synced_vm:
+                        owned_session = synced_vm
                 # Per-segment state sync, STATUS refresh, and checkpoint!
                 reconcile_competition_state(
                     paths, colab_adapter=None, stop_orphan_colab=False
@@ -1068,47 +1074,49 @@ def run_resume_segment(
             raise
         finally:
             # Safe teardown always runs, independently guarded so no failure skips state saves.
-            if owned_session is not None and c_adapter is not None and cfg.compute.stop_on_exit:
-                balance_after: float | None = None
-                confirmed_stopped = False
+            if c_adapter is not None and cfg.compute.stop_on_exit:
                 cur_state = load_pipeline_state(paths)
-                if cur_state.owned_colab_session == owned_session:
-                    try:
-                        c_adapter.stop(owned_session, paths=paths)
+                active_vm = cur_state.owned_colab_session or owned_session
+                if active_vm is not None:
+                    balance_after: float | None = None
+                    confirmed_stopped = False
+                    if cur_state.owned_colab_session == active_vm:
+                        try:
+                            c_adapter.stop(active_vm, paths=paths)
+                            confirmed_stopped = True
+                        except Exception as exc:
+                            record_event(
+                                paths,
+                                "colab.stop_failed",
+                                details={"session_name": active_vm, "error": str(exc)[:300]},
+                            )
+                            try:
+                                active_vms = c_adapter.sessions()
+                                if active_vm not in active_vms:
+                                    confirmed_stopped = True
+                                    cur_state = load_pipeline_state(paths)
+                                    if cur_state.owned_colab_session == active_vm:
+                                        cur_state.owned_colab_session = None
+                                        save_pipeline_state(paths, cur_state)
+                            except Exception:
+                                confirmed_stopped = False
+                    else:
                         confirmed_stopped = True
+                    try:
+                        balance_after = c_adapter.usage().balance_cu
+                    except Exception:
+                        balance_after = None
+                    try:
+                        budget.mark_vm_stopped(
+                            balance_after=balance_after,
+                            confirmed_stopped=confirmed_stopped,
+                        )
                     except Exception as exc:
                         record_event(
                             paths,
-                            "colab.stop_failed",
-                            details={"session_name": owned_session, "error": str(exc)[:300]},
+                            "budget.finalize_failed",
+                            details={"error": str(exc)[:300]},
                         )
-                        try:
-                            active_vms = c_adapter.sessions()
-                            if owned_session not in active_vms:
-                                confirmed_stopped = True
-                                cur_state = load_pipeline_state(paths)
-                                if cur_state.owned_colab_session == owned_session:
-                                    cur_state.owned_colab_session = None
-                                    save_pipeline_state(paths, cur_state)
-                        except Exception:
-                            confirmed_stopped = False
-                else:
-                    confirmed_stopped = True
-                try:
-                    balance_after = c_adapter.usage().balance_cu
-                except Exception:
-                    balance_after = None
-                try:
-                    budget.mark_vm_stopped(
-                        balance_after=balance_after,
-                        confirmed_stopped=confirmed_stopped,
-                    )
-                except Exception as exc:
-                    record_event(
-                        paths,
-                        "budget.finalize_failed",
-                        details={"error": str(exc)[:300]},
-                    )
 
             if (
                 not is_stop_requested(paths)

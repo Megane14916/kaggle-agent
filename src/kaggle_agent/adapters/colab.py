@@ -33,6 +33,12 @@ class ColabCliError(RuntimeError):
     """Raised when a Colab CLI invocation fails or returns unexpected output."""
 
 
+def is_session_not_found_error(exc: BaseException) -> bool:
+    """Return True when Colab CLI reports that the named session no longer exists."""
+    msg = str(exc).lower()
+    return "session" in msg and "not found" in msg
+
+
 @dataclass(frozen=True)
 class ColabUsage:
     balance_cu: float | None

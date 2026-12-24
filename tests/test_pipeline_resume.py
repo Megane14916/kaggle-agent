@@ -287,3 +287,80 @@ def test_resume_archives_stale_fixed_interrupt_between_segments(tmp_path: Path) 
     archives = list(paths.sessions.glob("hma-*/previous_fixed_interrupt"))
     assert len(archives) == 2
 
+
+def test_is_session_not_found_and_gate_reprovisions_dead_colab(tmp_path: Path) -> None:
+    from kaggle_agent.adapters.colab import ColabCliError, ColabUsage, is_session_not_found_error
+    from kaggle_agent.budget import BudgetState, update_budget_state
+    from kaggle_agent.evaluation.gate import KaggleGateState, prepare_gate_paths
+    from kaggle_agent.state import CompetitionPaths, load_pipeline_state, save_pipeline_state
+
+    assert is_session_not_found_error(
+        ColabCliError("[colab] Session 'ka-demo-abc123' not found.")
+    )
+    assert not is_session_not_found_error(ColabCliError("SyntaxError in user script"))
+
+    _init_with_data(tmp_path, "reprov-demo")
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "reprov-demo")
+    pstate = load_pipeline_state(paths)
+    pstate.owned_colab_session = "ka-reprov-old001"
+    save_pipeline_state(paths, pstate)
+
+    import time
+
+    now_ts = time.time()
+
+    def _seed_budget(b: BudgetState) -> None:
+        b.active_session_id = "sess-reprov"
+        b.owned_vm_session = "ka-reprov-old001"
+        b.owned_vm_gpu = "T4"
+        b.owned_vm_started_at = now_ts - 60.0
+        b.owned_vm_last_accounted_at = now_ts - 60.0
+        b.owned_vm_rate_cu_per_hr = 1.32
+
+    update_budget_state(paths, _seed_budget)
+
+    gp = prepare_gate_paths(
+        paths,
+        tmp_path / "gate",
+        port=19999,
+        backend="colab",
+        colab_session="ka-reprov-old001",
+        colab_gpu="T4",
+        max_session_cu=35.0,
+        max_competition_cu=100.0,
+        budget_session_id="sess-reprov",
+    )
+    import json
+
+    gs = KaggleGateState(json.loads(gp.eval_config_file.read_text(encoding="utf-8")))
+
+    provisioned: list[tuple[str, str | None]] = []
+
+    class FakeColab:
+        def usage(self) -> ColabUsage:
+            return ColabUsage(
+                balance_cu=195.0,
+                usage_rate_per_hr=1.32 if provisioned else 0.0,
+                active_assignments=1 if provisioned else 0,
+                raw_output="",
+            )
+
+        def provision(self, name: str, *, gpu: str | None = None, paths: Any = None) -> str:
+            provisioned.append((name, gpu))
+            st = load_pipeline_state(paths)
+            st.owned_colab_session = name
+            save_pipeline_state(paths, st)
+            return name
+
+    new_name = gs._try_reprovision_colab(
+        dead_session="ka-reprov-old001",
+        colab_adapter=FakeColab(),
+        max_session_cu=35.0,
+        max_competition_cu=100.0,
+        budget_session_id="sess-reprov",
+    )
+    assert new_name is not None and new_name != "ka-reprov-old001"
+    assert provisioned == [(new_name, "T4")]
+    assert gs.config["colab_session"] == new_name
+    assert load_pipeline_state(paths).owned_colab_session == new_name
+
