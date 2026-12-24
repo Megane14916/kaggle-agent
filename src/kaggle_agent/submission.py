@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from kaggle_agent.adapters.kaggle import KaggleAdapter, KaggleCliError
+from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.evaluation.contract import (
     ValidationContract,
     load_validation_contract,
@@ -22,6 +24,7 @@ from kaggle_agent.state import (
     load_pipeline_state,
     read_jsonl,
     record_event,
+    submission_lock,
     utc_now_iso,
 )
 
@@ -111,7 +114,7 @@ def audit_submission_csv(
         if metric_spec.requires_non_negative and np.any(vals < 0.0):
             errors.append(f"prediction column {pcol!r} has negative values")
 
-    digest = sha256_file(candidate_path) if not errors else sha256_file(candidate_path)
+    digest = sha256_file(candidate_path)
     return SubmissionAuditResult(
         valid=len(errors) == 0,
         errors=errors,
@@ -121,14 +124,57 @@ def audit_submission_csv(
     )
 
 
+def _verify_candidate_provenance(
+    paths: CompetitionPaths,
+    experiment_id: str,
+    contract: ValidationContract,
+    test_preds_path: Path,
+) -> None:
+    """Verify MLflow status, validation_version match, and artifact manifest SHA-256."""
+    eval_dir = paths.sessions / "evaluations" / experiment_id
+    manifest_path = eval_dir / "artifact_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_ver = manifest.get("validation_version")
+        if manifest_ver is not None and int(manifest_ver) != contract.version:
+            raise SubmissionError(
+                f"Candidate {experiment_id} was evaluated under validation contract "
+                f"v{manifest_ver}, but active contract is v{contract.version}."
+            )
+        expected_hash = manifest.get("files", {}).get("test_preds.csv")
+        if expected_hash is not None:
+            actual_hash = sha256_file(test_preds_path)
+            if actual_hash != expected_hash:
+                raise SubmissionError(
+                    f"Artifact hash mismatch for {experiment_id}/test_preds.csv: "
+                    f"expected {expected_hash}, got {actual_hash}."
+                )
+
+    if paths.mlflow_db.is_file():
+        tracker = MLflowTracker(paths)
+        runs = {r.experiment_id: r for r in tracker.list_runs()}
+        run = runs.get(experiment_id)
+        if run is None:
+            raise SubmissionError(
+                f"Candidate {experiment_id} is not a finished, committed MLflow experiment."
+            )
+        if run.validation_version is not None and run.validation_version != contract.version:
+            raise SubmissionError(
+                f"MLflow validation_version mismatch for {experiment_id}: "
+                f"v{run.validation_version} != v{contract.version}."
+            )
+
+
 def build_submission_candidate(
     paths: CompetitionPaths,
     experiment_id: str | None = None,
+    *,
+    verify_provenance: bool = True,
 ) -> tuple[str, Path, SubmissionAuditResult]:
     """Generate and audit a submission CSV from a committed experiment's `test_preds.csv`."""
     contract = load_validation_contract(paths)
     state = load_pipeline_state(paths)
-    target_exp = experiment_id or state.best_experiment_id
+    target_exp = experiment_id or state.best_submittable_experiment_id or state.best_experiment_id
     if not target_exp:
         raise SubmissionError("No candidate experiment ID specified and no best experiment found.")
     if not contract.sample_submission_file:
@@ -139,6 +185,9 @@ def build_submission_candidate(
     test_preds_path = eval_dir / "test_preds.csv"
     if not test_preds_path.is_file():
         raise SubmissionError(f"test_preds.csv not found for {target_exp}: {test_preds_path}")
+
+    if verify_provenance:
+        _verify_candidate_provenance(paths, target_exp, contract, test_preds_path)
 
     sample_df = pd.read_csv(sample_path)
     pred_cols = [c for c in sample_df.columns if c not in contract.id_columns]
@@ -187,120 +236,150 @@ def submit_candidate(
     *,
     experiment_id: str | None = None,
     approve: bool = False,
+    approved_sha256: str | None = None,
     message: str | None = None,
     kaggle_adapter: KaggleAdapter | None = None,
     max_submissions_per_session: int = 1,
+    session_submissions_used: int = 0,
+    verify_provenance: bool = True,
 ) -> dict[str, Any]:
-    """Audit and (only with explicit `approve=True`) submit a candidate CSV to Kaggle."""
-    target_exp, cand_path, audit = build_submission_candidate(paths, experiment_id)
-    if not audit.valid or not audit.sha256:
-        raise SubmissionError(f"Submission audit failed for {target_exp}: {audit.errors}")
+    """Audit and (only with explicit `approve=True`) submit a candidate CSV to Kaggle.
 
-    known = _known_hashes(paths)
-    if audit.sha256 in known:
-        prev_status = known[audit.sha256].get("status", "UNKNOWN")
-        raise DuplicateSubmissionError(
-            f"Candidate {target_exp} (sha256={audit.sha256[:12]}) already exists in ledger "
-            f"with status={prev_status!r}."
+    Holds `submission.lock` across duplicate check -> quota check -> intent write -> submit.
+    """
+    with submission_lock(paths):
+        target_exp, cand_path, audit = build_submission_candidate(
+            paths, experiment_id, verify_provenance=verify_provenance
         )
+        if not audit.valid or not audit.sha256:
+            raise SubmissionError(f"Submission audit failed for {target_exp}: {audit.errors}")
 
-    sub_message = (message or f"kaggle-agent {target_exp} ({audit.sha256[:10]})").strip()
-    if not approve:
-        return {
-            "status": "APPROVAL_REQUIRED",
-            "submitted": False,
-            "experiment_id": target_exp,
-            "candidate_path": str(cand_path),
-            "candidate_sha256": audit.sha256,
-            "row_count": audit.row_count,
-            "message": sub_message,
-        }
+        if approved_sha256 is not None and audit.sha256 != approved_sha256.strip().lower():
+            raise SubmissionError(
+                f"Approved hash mismatch: expected {approved_sha256}, actual {audit.sha256}."
+            )
 
-    if max_submissions_per_session < 1:
-        raise SubmissionError("max_submissions_per_session must be >= 1.")
+        known = _known_hashes(paths)
+        if audit.sha256 in known:
+            prev_status = known[audit.sha256].get("status", "UNKNOWN")
+            raise DuplicateSubmissionError(
+                f"Candidate {target_exp} (sha256={audit.sha256[:12]}) already exists in ledger "
+                f"with status={prev_status!r}."
+            )
 
-    adapter = kaggle_adapter or KaggleAdapter()
-    try:
-        limits = adapter.submission_limits(paths.slug)
-    except KaggleCliError as exc:
-        raise SubmissionError(f"Could not verify submission quota before submit: {exc}") from exc
+        sub_message = (message or f"kaggle-agent {target_exp} ({audit.sha256[:10]})").strip()
+        if not approve:
+            return {
+                "status": "APPROVAL_REQUIRED",
+                "submitted": False,
+                "slug": paths.slug,
+                "experiment_id": target_exp,
+                "candidate_path": str(cand_path),
+                "candidate_sha256": audit.sha256,
+                "row_count": audit.row_count,
+                "message": sub_message,
+            }
 
-    allowed_now = limits.get("numAllowedNow")
-    if isinstance(allowed_now, int) and allowed_now <= 0:
-        raise SubmissionError("Daily submission quota is exhausted (numAllowedNow=0).")
+        if max_submissions_per_session < 1:
+            raise SubmissionError("max_submissions_per_session must be >= 1.")
+        if session_submissions_used >= max_submissions_per_session:
+            raise SubmissionError(
+                f"Session submission limit reached: "
+                f"used={session_submissions_used}, limit={max_submissions_per_session}."
+            )
 
-    # Record intent BEFORE sending to Kaggle so lost responses never trigger blind resubmits.
-    append_jsonl(
-        paths.submissions_file,
-        {
-            "timestamp": utc_now_iso(),
-            "experiment_id": target_exp,
-            "candidate_path": str(cand_path),
-            "candidate_sha256": audit.sha256,
-            "message": sub_message,
-            "status": "PENDING_REQUEST",
-        },
-    )
-    record_event(
-        paths,
-        "submission.requested",
-        experiment_id=target_exp,
-        details={"candidate_sha256": audit.sha256, "message": sub_message},
-    )
+        adapter = kaggle_adapter or KaggleAdapter()
+        try:
+            limits = adapter.submission_limits(paths.slug)
+        except KaggleCliError as exc:
+            raise SubmissionError(
+                f"Could not verify submission quota before submit: {exc}"
+            ) from exc
 
-    try:
-        cli_output = adapter.submit(paths.slug, cand_path, sub_message)
-    except KaggleCliError as exc:
+        allowed_now = limits.get("numAllowedNow")
+        if not isinstance(allowed_now, int) or isinstance(allowed_now, bool):
+            raise SubmissionError(
+                f"Submission quota could not be confirmed (got {allowed_now!r}); refusing submit."
+            )
+        if allowed_now <= 0:
+            raise SubmissionError("Daily submission quota is exhausted (numAllowedNow=0).")
+
+        # Record intent BEFORE sending to Kaggle so lost responses never trigger blind resubmits.
         append_jsonl(
             paths.submissions_file,
             {
                 "timestamp": utc_now_iso(),
+                "slug": paths.slug,
                 "experiment_id": target_exp,
                 "candidate_path": str(cand_path),
                 "candidate_sha256": audit.sha256,
                 "message": sub_message,
-                "status": "PENDING_RECONCILE",
-                "error": str(exc)[:500],
+                "status": "PENDING_REQUEST",
             },
         )
         record_event(
             paths,
-            "submission.unconfirmed",
+            "submission.requested",
             experiment_id=target_exp,
-            details={"candidate_sha256": audit.sha256, "error": str(exc)[:300]},
+            details={"candidate_sha256": audit.sha256, "message": sub_message},
         )
-        raise SubmissionError(
-            "Submission response was unconfirmed. Reconcile against Kaggle history before "
-            f"retrying. Detail: {exc}"
-        ) from exc
 
-    append_jsonl(
-        paths.submissions_file,
-        {
-            "timestamp": utc_now_iso(),
+        try:
+            cli_output = adapter.submit(paths.slug, cand_path, sub_message)
+        except KaggleCliError as exc:
+            append_jsonl(
+                paths.submissions_file,
+                {
+                    "timestamp": utc_now_iso(),
+                    "slug": paths.slug,
+                    "experiment_id": target_exp,
+                    "candidate_path": str(cand_path),
+                    "candidate_sha256": audit.sha256,
+                    "message": sub_message,
+                    "status": "PENDING_RECONCILE",
+                    "error": str(exc)[:500],
+                },
+            )
+            record_event(
+                paths,
+                "submission.unconfirmed",
+                experiment_id=target_exp,
+                details={"candidate_sha256": audit.sha256, "error": str(exc)[:300]},
+            )
+            raise SubmissionError(
+                "Submission response was unconfirmed. Reconcile against Kaggle history before "
+                f"retrying. Detail: {exc}"
+            ) from exc
+
+        append_jsonl(
+            paths.submissions_file,
+            {
+                "timestamp": utc_now_iso(),
+                "slug": paths.slug,
+                "experiment_id": target_exp,
+                "candidate_path": str(cand_path),
+                "candidate_sha256": audit.sha256,
+                "message": sub_message,
+                "status": "PENDING",
+                "cli_response": cli_output[:500],
+            },
+        )
+        record_event(
+            paths,
+            "submission.submitted",
+            experiment_id=target_exp,
+            details={"candidate_sha256": audit.sha256},
+        )
+        return {
+            "status": "PENDING",
+            "submitted": True,
+            "slug": paths.slug,
             "experiment_id": target_exp,
             "candidate_path": str(cand_path),
             "candidate_sha256": audit.sha256,
             "message": sub_message,
-            "status": "PENDING",
-            "cli_response": cli_output[:500],
-        },
-    )
-    record_event(
-        paths,
-        "submission.submitted",
-        experiment_id=target_exp,
-        details={"candidate_sha256": audit.sha256},
-    )
-    return {
-        "status": "PENDING",
-        "submitted": True,
-        "experiment_id": target_exp,
-        "candidate_path": str(cand_path),
-        "candidate_sha256": audit.sha256,
-        "message": sub_message,
-        "cli_response": cli_output,
-    }
+            "cli_response": cli_output,
+        }
 
 
 def reconcile_submissions(
@@ -309,40 +388,42 @@ def reconcile_submissions(
     kaggle_adapter: KaggleAdapter | None = None,
 ) -> dict[str, Any]:
     """Match local submission ledger entries with official Kaggle submission history."""
-    adapter = kaggle_adapter or KaggleAdapter()
-    remote_rows = adapter.submissions(paths.slug)
-    local_rows = read_jsonl(paths.submissions_file)
-    latest_by_hash: dict[str, dict[str, Any]] = {}
-    for row in local_rows:
-        digest = row.get("candidate_sha256")
-        if isinstance(digest, str):
-            latest_by_hash[digest] = row
+    with submission_lock(paths):
+        adapter = kaggle_adapter or KaggleAdapter()
+        remote_rows = adapter.submissions(paths.slug)
+        local_rows = read_jsonl(paths.submissions_file)
+        latest_by_hash: dict[str, dict[str, Any]] = {}
+        for row in local_rows:
+            digest = row.get("candidate_sha256")
+            if isinstance(digest, str):
+                latest_by_hash[digest] = row
 
-    reconciled: list[dict[str, Any]] = []
-    for digest, row in latest_by_hash.items():
-        if row.get("status") not in {"PENDING_REQUEST", "PENDING_RECONCILE", "PENDING"}:
-            continue
-        msg = str(row.get("message", ""))
-        matched = next(
-            (r for r in remote_rows if msg and msg in str(r.get("description", ""))),
-            None,
-        )
-        if matched is not None:
-            public_score = matched.get("publicScore")
-            remote_status = str(matched.get("status", "pending")).upper()
-            new_row = {
-                "timestamp": utc_now_iso(),
-                "experiment_id": row.get("experiment_id"),
-                "candidate_sha256": digest,
-                "message": msg,
-                "status": remote_status,
-                "remote_ref": matched.get("ref"),
-                "public_score": public_score,
-            }
-            append_jsonl(paths.submissions_file, new_row)
-            reconciled.append(new_row)
+        reconciled: list[dict[str, Any]] = []
+        for digest, row in latest_by_hash.items():
+            if row.get("status") not in {"PENDING_REQUEST", "PENDING_RECONCILE", "PENDING"}:
+                continue
+            msg = str(row.get("message", ""))
+            matched = next(
+                (r for r in remote_rows if msg and msg in str(r.get("description", ""))),
+                None,
+            )
+            if matched is not None:
+                public_score = matched.get("publicScore")
+                remote_status = str(matched.get("status", "pending")).upper()
+                new_row = {
+                    "timestamp": utc_now_iso(),
+                    "slug": paths.slug,
+                    "experiment_id": row.get("experiment_id"),
+                    "candidate_sha256": digest,
+                    "message": msg,
+                    "status": remote_status,
+                    "remote_ref": matched.get("ref"),
+                    "public_score": public_score,
+                }
+                append_jsonl(paths.submissions_file, new_row)
+                reconciled.append(new_row)
 
-    return {
-        "remote_count": len(remote_rows),
-        "reconciled": reconciled,
-    }
+        return {
+            "remote_count": len(remote_rows),
+            "reconciled": reconciled,
+        }

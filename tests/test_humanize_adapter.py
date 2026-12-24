@@ -93,5 +93,8 @@ def test_run_fixed_k_detects_runtime_model_mismatch(tmp_path: Path) -> None:
             review_turn_seconds=45,
             finalize_reserve_seconds=10,
             cleanup_reserve_seconds=15,
-            test_profile=TestProfileConfig(),
+            test_profile=TestProfileConfig(
+                agy_model="gemini-4-hydrogen-low",
+                agy_secondary_model="gemini-helium-low",
+            ),
         )

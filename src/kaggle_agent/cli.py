@@ -4,28 +4,27 @@ from __future__ import annotations
 
 import json
 import sys
-import uuid
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
 
 from kaggle_agent.adapters.colab import ColabAdapter
-from kaggle_agent.adapters.humanize import HumanizeAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
+from kaggle_agent.budget import BudgetExceededError
 from kaggle_agent.config import load_config, normalize_slug
 from kaggle_agent.doctor import run_doctor
+from kaggle_agent.evaluation.auto_contract import (
+    UnsupportedCompetitionError,
+    propose_and_create_contract,
+)
 from kaggle_agent.evaluation.contract import (
+    CvStrategy,
     create_validation_contract,
     format_contract_summary,
     load_validation_contract,
 )
-from kaggle_agent.evaluation.gate import (
-    GateServer,
-    evaluate_script_via_gate_route,
-    find_free_port,
-    prepare_gate_paths,
-)
+from kaggle_agent.evaluation.gate import evaluate_script_via_gate_route
 from kaggle_agent.evaluation.metrics import TaskType
 from kaggle_agent.evaluation.runner import LocalEvaluator
 from kaggle_agent.memory import refresh_status_md
@@ -70,6 +69,11 @@ def _resolve_paths(slug_or_url: str, config_path: Path | None) -> tuple[Competit
     comp_dir = cfg.resolve_competitions_dir()
     slug = normalize_slug(slug_or_url)
     return CompetitionPaths.for_slug(comp_dir, slug), comp_dir
+
+
+def _ka_executable() -> str:
+    ka_exe = Path(sys.executable).parent / "kaggle-agent"
+    return str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
 
 
 @app.command("init")
@@ -144,6 +148,13 @@ def cmd_contract(
     target: Annotated[str, typer.Option("--target", help="Target column name.")],
     id_column: Annotated[list[str], typer.Option("--id-column", help="ID column (repeatable).")],
     metric: Annotated[str, typer.Option("--metric", help="Trusted metric name.")],
+    cv_strategy: Annotated[
+        CvStrategy | None,
+        typer.Option("--cv-strategy", help="kfold|stratified_kfold|group_kfold"),
+    ] = None,
+    group_column: Annotated[
+        str | None, typer.Option("--group-column", help="Group column for group_kfold.")
+    ] = None,
     n_splits: Annotated[int | None, typer.Option("--n-splits", help="Number of CV folds.")] = None,
     seed: Annotated[int | None, typer.Option("--seed", help="Random seed.")] = None,
     version: Annotated[int, typer.Option("--version", help="Contract version.")] = 1,
@@ -162,6 +173,8 @@ def cmd_contract(
         target=target,
         id_columns=list(id_column),
         metric=metric,
+        cv_strategy=cv_strategy,
+        group_column=group_column,
         n_splits=n_splits if n_splits is not None else cfg.evaluation.default_n_splits,
         seed=seed if seed is not None else cfg.evaluation.seed,
         version=version,
@@ -175,6 +188,7 @@ def cmd_contract(
         details={
             "version": contract.version,
             "metric": contract.metric,
+            "cv_strategy": contract.cv_strategy,
             "n_splits": contract.n_splits,
         },
     )
@@ -187,6 +201,9 @@ def cmd_evaluate(
     script: Annotated[Path, typer.Option("--script", help="Training script path.")],
     hypothesis: Annotated[
         str | None, typer.Option("--hypothesis", help="Short hypothesis note.")
+    ] = None,
+    change_summary: Annotated[
+        str | None, typer.Option("--change-summary", help="Summary of changes vs baseline.")
     ] = None,
     params_json: Annotated[
         str | None, typer.Option("--params", help="Optional JSON object of experiment parameters.")
@@ -205,19 +222,18 @@ def cmd_evaluate(
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
     """Run a fold-by-fold evaluation (local, Colab, or via trusted gate) and log to MLflow."""
+    cfg = load_config(config)
     if gate_route is not None:
-        # Delegate execution to the trusted GateServer so the fenced agent never touches
-        # Colab credentials, MLflow DB, or trusted evaluation data directly.
-        cfg = load_config(config)
         resp = evaluate_script_via_gate_route(
             gate_route,
             script,
+            hypothesis=hypothesis,
+            change_summary=change_summary,
             timeout=cfg.execution.max_experiment_minutes * 60.0 + 120.0,
         )
         typer.echo(json.dumps(resp, ensure_ascii=False, indent=2))
         return
 
-    cfg = load_config(config)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     if not paths.validation_file.is_file():
         typer.echo(
@@ -247,12 +263,14 @@ def cmd_evaluate(
         timeout_seconds=cfg.execution.max_experiment_minutes * 60.0,
         colab_adapter=colab_adapter,
         colab_session=colab_session if backend == "colab" else None,
+        isolation_mode=cfg.compute.isolation_mode,
+        allow_unisolated_eval=cfg.profiles.test.allow_unisolated_eval,
     )
     result = evaluator.run_experiment(
         script,
         params=parsed_params,
         hypothesis=hypothesis,
-        gate_route_path=gate_route,
+        change_summary=change_summary,
     )
     typer.echo(result.model_dump_json(indent=2))
 
@@ -292,12 +310,11 @@ def cmd_explore(
     ] = "test",
     compute: Annotated[
         Literal["local", "cpu", "colab"],
-        typer.Option(
-            "--compute", help="Execution backend: local, cpu (Colab CPU), or colab (GPU)."
-        ),
+        typer.Option("--compute", help="Execution backend: local, cpu, or colab (GPU)."),
     ] = "cpu",
-    gpu: Annotated[
-        str | None, typer.Option("--gpu", help="Explicit Colab GPU (e.g. L4, T4).")
+    gpu: Annotated[str | None, typer.Option("--gpu", help="Explicit Colab GPU.")] = None,
+    allow_gpu: Annotated[
+        bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
     ] = None,
     k: Annotated[
         int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
@@ -313,114 +330,53 @@ def cmd_explore(
     ] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
-    """Run an HMA fixed-k exploration session reusing one Colab runtime and logging to MLflow."""
+    """Run one HMA fixed-k exploration segment using the unified strategy runner."""
     cfg = load_config(config)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
-    if not paths.validation_file.is_file():
-        typer.echo(f"Validation contract missing for {paths.slug!r}.", err=True)
-        raise typer.Exit(code=1)
-
     fc_path = flame_chase_path or cfg.hma.flame_chase_path
     if fc_path is None:
         typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
         raise typer.Exit(code=2)
 
-    test_profile = cfg.profiles.test if profile == "test" else None
-    first_model = cfg.profiles.test.agy_model
-    second_model = cfg.profiles.test.agy_secondary_model
-    experiments_per_turn = k if k is not None else cfg.hma.experiments_per_turn
-
-    session_id = f"hma-{uuid.uuid4().hex[:8]}"
-    session_dir = paths.sessions / session_id
-    gate_dir = session_dir / "gate"
-    hma_run_dir = session_dir / "hma"
-    logs_dir = session_dir / "logs"
-
-    colab_adapter: ColabAdapter | None = None
-    owned_session: str | None = None
     try:
-        if compute in {"cpu", "colab"}:
-            selected_gpu = "CPU" if compute == "cpu" else (gpu or cfg.compute.gpu)
-            colab_adapter = ColabAdapter(
-                executable=cfg.compute.colab_executable,
-                auth=cfg.compute.colab_auth,
-                timeout_seconds=cfg.execution.max_experiment_minutes * 60.0,
-            )
-            owned_session = f"ka-{paths.slug[:20]}-{session_id[-6:]}"
-            colab_adapter.provision(owned_session, gpu=selected_gpu, paths=paths)
-
-        port = find_free_port()
-        gate_paths = prepare_gate_paths(
+        summary = run_resume_segment(
             paths,
-            gate_dir,
-            port=port,
-            backend="colab" if owned_session is not None else "local",
-            colab_session=owned_session,
-            colab_executable=cfg.compute.colab_executable,
-            colab_auth=cfg.compute.colab_auth,
-            max_experiment_minutes=cfg.execution.max_experiment_minutes,
+            cfg=cfg,
+            flame_chase_path=fc_path,
+            eval_cmd_executable=_ka_executable(),
+            config_path=config,
+            profile=profile,
+            compute=compute,
+            gpu=gpu,
+            allow_gpu=allow_gpu,
+            k=k,
+            duration_seconds=duration_seconds,
+            review_reserve_seconds=review_reserve_seconds,
+            review_turn_seconds=review_turn_seconds,
+            rest_seconds=rest_seconds,
+            refresh=False,
+            use_ai_strategy=False,
+            max_segments=1,
+            task_prompt=task_prompt,
         )
-        ka_exe = Path(sys.executable).parent / "kaggle-agent"
-        ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
-        eval_cmd_parts = [
-            ka_cmd,
-            "evaluate",
-            paths.slug,
-            "--script",
-            "<YOUR_SCRIPT.py>",
-            "--gate-route",
-            ".fixed-interrupt/route.json",
-        ]
-        if config is not None:
-            eval_cmd_parts.extend(["--config", str(config.resolve())])
-        eval_cmd = " ".join(eval_cmd_parts)
-
-        default_prompt = (
-            f"Work on Kaggle competition '{paths.slug}'. "
-            "Read AGENTS.md, TASK.md, and inspect src/. "
-            "Create or modify a training script conforming to --fold-spec and evaluate it using:\n"
-            f"`{eval_cmd}`\n"
-            "This command runs CV, records the result in MLflow, and submits the validated OOF "
-            "to the blind evaluator gate. Only valid, non-duplicate experiments count."
-        )
-        prompt = task_prompt.replace("{eval_cmd}", eval_cmd) if task_prompt else default_prompt
-        adapter = HumanizeAdapter(flame_chase_path=fc_path, uvx_executable=cfg.hma.hmz_executable)
-        with GateServer(flame_chase_path=fc_path, gate_paths=gate_paths, port=port):
-            result = adapter.run_fixed_k(
-                workspace=paths.workspace,
-                task_prompt=prompt,
-                first_model=first_model,
-                second_model=second_model,
-                gate_config_file=gate_paths.gate_config_file,
-                run_dir=hma_run_dir,
-                logs_dir=logs_dir,
-                max_valid_submissions_per_session=experiments_per_turn,
-                active_time_limit_seconds=float(duration_seconds),
-                review_reserve_seconds=float(review_reserve_seconds),
-                review_turn_seconds=float(review_turn_seconds),
-                finalize_reserve_seconds=10.0,
-                cleanup_reserve_seconds=15.0,
-                rest_seconds=rest_seconds,
-                poll_seconds=0.5,
-                test_profile=test_profile,
-            )
-    finally:
-        if owned_session is not None and colab_adapter is not None and cfg.compute.stop_on_exit:
-            colab_adapter.stop(owned_session, paths=paths)
+    except BudgetExceededError as exc:
+        typer.echo(f"Budget exceeded: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     typer.echo(
         json.dumps(
             {
-                "session_id": session_id,
-                "colab_session": owned_session,
-                "exit_code": result.exit_code,
-                "status": result.status,
-                "accepted": result.accepted,
-                "turns": result.turns,
-                "selected_submission_id": result.selected_submission_id,
-                "models_seen": result.models_seen,
-                "sessions_seen": result.sessions_seen,
-                "turn_rows": result.turn_rows,
+                "session_id": summary.session_id,
+                "colab_session": summary.colab_session,
+                "exit_code": summary.hma_result.exit_code,
+                "status": summary.hma_result.status,
+                "accepted": summary.hma_result.accepted,
+                "turns": summary.hma_result.turns,
+                "selected_submission_id": summary.hma_result.selected_submission_id,
+                "models_seen": summary.hma_result.models_seen,
+                "sessions_seen": summary.hma_result.sessions_seen,
+                "turn_rows": summary.hma_result.turn_rows,
+                "budget": summary.budget_snapshot,
             },
             ensure_ascii=False,
             indent=2,
@@ -443,9 +399,11 @@ def cmd_status(
         raise typer.Exit(code=1)
 
     refresh_warnings: list[str] = []
+    lb_analysis: dict[str, object] | None = None
     if refresh:
         refreshed = refresh_competition_status(paths)
         refresh_warnings = list(refreshed.get("warnings", []))
+        lb_analysis = refreshed.get("leaderboard_analysis")
     else:
         refresh_status_md(paths)
 
@@ -457,8 +415,11 @@ def cmd_status(
         "phase": state.phase,
         "best_experiment_id": state.best_experiment_id,
         "best_score": state.best_score,
+        "best_submittable_experiment_id": state.best_submittable_experiment_id,
+        "best_submittable_score": state.best_submittable_score,
         "best_metric": state.best_metric,
         "best_direction": state.best_direction,
+        "best_validation_version": state.best_validation_version,
         "next_experiment_seq": state.next_experiment_seq,
         "owned_colab_session": state.owned_colab_session,
         "last_stop_reason": state.last_stop_reason,
@@ -475,6 +436,7 @@ def cmd_status(
         "top_lb_score": meta.top_lb_score,
         "num_allowed_submissions_now": meta.num_allowed_submissions_now,
         "last_refreshed_at": meta.last_refreshed_at,
+        "leaderboard_analysis": lb_analysis,
         "validation_contract_ready": paths.validation_file.is_file(),
         "refresh_warnings": refresh_warnings,
     }
@@ -497,6 +459,7 @@ def cmd_plan(
 ) -> None:
     """Update STRATEGY.md and state/latest_plan.json using Strategist."""
     cfg = load_config(config)
+    active_profile = cfg.get_profile(profile)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     if not paths.pipeline_file.is_file():
         typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
@@ -504,9 +467,9 @@ def cmd_plan(
 
     plan, used_ai = generate_strategy_plan(
         paths,
-        model=cfg.profiles.test.agy_model,
+        model=active_profile.agy_model,
         max_segment_minutes=max_segment_minutes,
-        test_profile=cfg.profiles.test if profile == "test" else None,
+        profile=active_profile,
         use_ai=not no_ai,
     )
     typer.echo(
@@ -545,6 +508,8 @@ def cmd_reconcile(
                 "marked_interrupted": report.marked_interrupted,
                 "stopped_orphan_colab": report.stopped_orphan_colab,
                 "contract_verified": report.contract_verified,
+                "rebuilt_best_experiment_id": report.rebuilt_best_experiment_id,
+                "rebuilt_best_submittable_id": report.rebuilt_best_submittable_id,
             },
             ensure_ascii=False,
             indent=2,
@@ -558,7 +523,7 @@ def cmd_stop(
     reason: Annotated[str, typer.Option("--reason", help="Stop reason note.")] = "user_requested",
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
-    """Safely stop owned Colab runtime, checkpoint notes, and mark competition PAUSED."""
+    """Safely terminate active HMA process, stop owned Colab VM, and checkpoint state."""
     cfg = load_config(config)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     if not paths.pipeline_file.is_file():
@@ -589,20 +554,27 @@ def cmd_resume(
         Literal["local", "cpu", "colab"],
         typer.Option("--compute", help="Execution backend: local, cpu, or colab (GPU)."),
     ] = "cpu",
-    gpu: Annotated[
-        str | None, typer.Option("--gpu", help="Explicit Colab GPU (e.g. L4, T4).")
+    gpu: Annotated[str | None, typer.Option("--gpu", help="Explicit Colab GPU.")] = None,
+    allow_gpu: Annotated[
+        bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
     ] = None,
     k: Annotated[
         int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
     ] = None,
     duration_seconds: Annotated[
-        int, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
-    ] = 300,
+        int | None, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
+    ] = None,
+    max_segments: Annotated[
+        int, typer.Option("--max-segments", min=1, help="Max outer strategy segments.")
+    ] = 1,
     review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
     review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
     rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
     refresh: Annotated[
         bool, typer.Option("--refresh", help="Refresh Kaggle metadata/quota/LB before resuming.")
+    ] = False,
+    gather_intel: Annotated[
+        bool, typer.Option("--gather-intel", help="Refresh public research intel before resuming.")
     ] = False,
     no_ai_strategy: Annotated[
         bool, typer.Option("--no-ai-strategy", help="Skip headless agy calls for plan/knowledge.")
@@ -612,44 +584,55 @@ def cmd_resume(
     ] = None,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
-    """Reconcile saved competition state, update strategy, and start a fresh HMA segment."""
+    """Reconcile saved competition state, update strategy, and start fresh HMA segments."""
     cfg = load_config(config)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     fc_path = flame_chase_path or cfg.hma.flame_chase_path
     if fc_path is None:
         typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
         raise typer.Exit(code=2)
-    ka_exe = Path(sys.executable).parent / "kaggle-agent"
-    ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
 
-    summary = run_resume_segment(
-        paths,
-        cfg=cfg,
-        flame_chase_path=fc_path,
-        eval_cmd_executable=ka_cmd,
-        config_path=config,
-        profile=profile,
-        compute=compute,
-        gpu=gpu,
-        k=k,
-        duration_seconds=duration_seconds,
-        review_reserve_seconds=review_reserve_seconds,
-        review_turn_seconds=review_turn_seconds,
-        rest_seconds=rest_seconds,
-        refresh=refresh,
-        use_ai_strategy=not no_ai_strategy,
-        task_prompt=task_prompt,
-    )
+    try:
+        summary = run_resume_segment(
+            paths,
+            cfg=cfg,
+            flame_chase_path=fc_path,
+            eval_cmd_executable=_ka_executable(),
+            config_path=config,
+            profile=profile,
+            compute=compute,
+            gpu=gpu,
+            allow_gpu=allow_gpu,
+            k=k,
+            duration_seconds=duration_seconds,
+            review_reserve_seconds=review_reserve_seconds,
+            review_turn_seconds=review_turn_seconds,
+            rest_seconds=rest_seconds,
+            refresh=refresh,
+            gather_intel=gather_intel,
+            use_ai_strategy=not no_ai_strategy,
+            max_segments=max_segments,
+            task_prompt=task_prompt,
+        )
+    except BudgetExceededError as exc:
+        typer.echo(f"Budget exceeded: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     typer.echo(
         json.dumps(
             {
                 "session_id": summary.session_id,
                 "colab_session": summary.colab_session,
+                "segments_completed": summary.segments_completed,
                 "reconciliation": {
                     "repaired_committed": summary.reconciliation.repaired_committed,
                     "marked_interrupted": summary.reconciliation.marked_interrupted,
                     "stopped_orphan_colab": summary.reconciliation.stopped_orphan_colab,
                     "contract_verified": summary.reconciliation.contract_verified,
+                    "rebuilt_best_experiment_id": summary.reconciliation.rebuilt_best_experiment_id,
+                    "rebuilt_best_submittable_id": (
+                        summary.reconciliation.rebuilt_best_submittable_id
+                    ),
                 },
                 "strategy_objective": summary.strategy_objective,
                 "strategy_used_ai": summary.strategy_used_ai,
@@ -659,6 +642,7 @@ def cmd_resume(
                 "turns": summary.hma_result.turns,
                 "models_seen": summary.hma_result.models_seen,
                 "sessions_seen": summary.hma_result.sessions_seen,
+                "budget": summary.budget_snapshot,
             },
             ensure_ascii=False,
             indent=2,
@@ -711,12 +695,17 @@ def cmd_report(
 def cmd_submit(
     slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
     candidate: Annotated[
-        str | None, typer.Option("--candidate", help="Experiment ID (defaults to best CV).")
+        str | None,
+        typer.Option("--candidate", help="Experiment ID (defaults to best submittable)."),
     ] = None,
     approve: Annotated[
         bool,
         typer.Option("--approve", help="Explicit approval to submit the audited CSV to Kaggle."),
     ] = False,
+    approved_sha256: Annotated[
+        str | None,
+        typer.Option("--approved-sha256", help="Verify exact SHA-256 of the approved candidate."),
+    ] = None,
     message: Annotated[
         str | None, typer.Option("--message", "-m", help="Submission description message.")
     ] = None,
@@ -742,6 +731,7 @@ def cmd_submit(
             paths,
             experiment_id=candidate,
             approve=approve,
+            approved_sha256=approved_sha256,
             message=message,
             max_submissions_per_session=cfg.submission.max_submissions_per_session,
         )
@@ -749,6 +739,51 @@ def cmd_submit(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@app.command("experiments")
+def cmd_experiments(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    top: Annotated[
+        int, typer.Option("--top", min=1, help="Number of top experiments to return.")
+    ] = 10,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """List top committed experiments from MLflow for the active validation version."""
+    paths, _ = _resolve_paths(slug_or_url, config)
+    if not paths.mlflow_db.is_file():
+        typer.echo(json.dumps([], ensure_ascii=False))
+        return
+
+    direction: str | None = None
+    version: int | None = None
+    if paths.validation_file.is_file():
+        contract = load_validation_contract(paths)
+        direction = contract.direction
+        version = contract.version
+    tracker = MLflowTracker(paths)
+    runs = tracker.list_runs(direction=direction, top=top, validation_version=version)
+    typer.echo(
+        json.dumps(
+            [
+                {
+                    "experiment_id": r.experiment_id,
+                    "score": r.score,
+                    "metric": r.metric,
+                    "direction": r.direction,
+                    "validation_version": r.validation_version,
+                    "has_test_preds": r.has_test_preds,
+                    "status": r.status,
+                    "run_id": r.run_id,
+                    "git_commit": r.git_commit,
+                    "duration_seconds": r.duration_seconds,
+                }
+                for r in runs
+            ],
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 @app.command("run")
@@ -775,10 +810,16 @@ def cmd_run(
         typer.Option("--compute", help="Execution backend: local, cpu, or colab (GPU)."),
     ] = "cpu",
     gpu: Annotated[str | None, typer.Option("--gpu", help="Explicit Colab GPU.")] = None,
+    allow_gpu: Annotated[
+        bool | None, typer.Option("--allow-gpu/--no-allow-gpu", help="Explicit GPU authorization.")
+    ] = None,
     k: Annotated[int | None, typer.Option("--k", min=1, help="Experiments per HMA turn.")] = None,
     duration_seconds: Annotated[
-        int, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
-    ] = 300,
+        int | None, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
+    ] = None,
+    max_segments: Annotated[
+        int, typer.Option("--max-segments", min=1, help="Max outer strategy segments.")
+    ] = 1,
     review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
     review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
     rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
@@ -790,8 +831,9 @@ def cmd_run(
     ] = False,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
-    """Initialize a new competition and run to an audited submission candidate (never submits)."""
+    """Initialize a new competition (auto-contract supported) and run to an audited candidate."""
     cfg = load_config(config)
+    active_profile = cfg.get_profile(profile)
     paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
     if paths.pipeline_file.is_file():
         typer.echo(
@@ -827,48 +869,66 @@ def cmd_run(
         contract_options=contract_opts,
     )
     if contract is None:
-        typer.echo(
-            json.dumps(
-                {
-                    "slug": paths.slug,
-                    "status": "INITIALIZED_NEEDS_CONTRACT",
-                    "next_step": f"kaggle-agent contract {paths.slug} --task-type ... --target ...",
-                },
-                ensure_ascii=False,
-                indent=2,
+        if no_ai_strategy:
+            typer.echo(
+                json.dumps(
+                    {
+                        "slug": paths.slug,
+                        "status": "INITIALIZED_NEEDS_CONTRACT",
+                        "next_step": f"kaggle-agent contract {paths.slug} --task-type ...",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
             )
-        )
-        return
+            return
+        try:
+            contract = propose_and_create_contract(
+                paths,
+                model=active_profile.agy_model,
+                default_n_splits=n_splits or cfg.evaluation.default_n_splits,
+                seed=seed or cfg.evaluation.seed,
+                profile=active_profile,
+            )
+        except UnsupportedCompetitionError as exc:
+            typer.echo(f"Unsupported competition for automatic contract: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
 
     fc_path = flame_chase_path or cfg.hma.flame_chase_path
     if fc_path is None:
         typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
         raise typer.Exit(code=2)
-    ka_exe = Path(sys.executable).parent / "kaggle-agent"
-    ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
 
-    summary = run_resume_segment(
-        paths,
-        cfg=cfg,
-        flame_chase_path=fc_path,
-        eval_cmd_executable=ka_cmd,
-        config_path=config,
-        profile=profile,
-        compute=compute,
-        gpu=gpu,
-        k=k,
-        duration_seconds=duration_seconds,
-        review_reserve_seconds=review_reserve_seconds,
-        review_turn_seconds=review_turn_seconds,
-        rest_seconds=rest_seconds,
-        refresh=True,
-        use_ai_strategy=not no_ai_strategy,
-    )
+    try:
+        summary = run_resume_segment(
+            paths,
+            cfg=cfg,
+            flame_chase_path=fc_path,
+            eval_cmd_executable=_ka_executable(),
+            config_path=config,
+            profile=profile,
+            compute=compute,
+            gpu=gpu,
+            allow_gpu=allow_gpu,
+            k=k,
+            duration_seconds=duration_seconds,
+            review_reserve_seconds=review_reserve_seconds,
+            review_turn_seconds=review_turn_seconds,
+            rest_seconds=rest_seconds,
+            refresh=True,
+            gather_intel=True,
+            use_ai_strategy=not no_ai_strategy,
+            max_segments=max_segments,
+        )
+    except BudgetExceededError as exc:
+        typer.echo(f"Budget exceeded: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     candidate_info: dict[str, object] | None = None
     state = load_pipeline_state(paths)
-    if state.best_experiment_id and contract.sample_submission_file:
-        exp_id, cand_path, audit = build_submission_candidate(paths, state.best_experiment_id)
+    best_cand = state.best_submittable_experiment_id or state.best_experiment_id
+    if best_cand and contract.sample_submission_file:
+        exp_id, cand_path, audit = build_submission_candidate(paths, best_cand)
         candidate_info = {
             "experiment_id": exp_id,
             "candidate_path": str(cand_path),
@@ -882,52 +942,15 @@ def cmd_run(
             {
                 "slug": paths.slug,
                 "session_id": summary.session_id,
+                "segments_completed": summary.segments_completed,
                 "status": summary.hma_result.status,
                 "accepted": summary.hma_result.accepted,
                 "best_experiment_id": state.best_experiment_id,
+                "best_submittable_experiment_id": state.best_submittable_experiment_id,
                 "best_score": state.best_score,
                 "candidate": candidate_info,
+                "budget": summary.budget_snapshot,
             },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-
-
-@app.command("experiments")
-def cmd_experiments(
-    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
-    top: Annotated[
-        int, typer.Option("--top", min=1, help="Number of top experiments to return.")
-    ] = 10,
-    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
-) -> None:
-    """List top committed experiments from MLflow."""
-    paths, _ = _resolve_paths(slug_or_url, config)
-    if not paths.mlflow_db.is_file():
-        typer.echo(json.dumps([], ensure_ascii=False))
-        return
-
-    direction: str | None = None
-    if paths.validation_file.is_file():
-        direction = load_validation_contract(paths).direction
-    tracker = MLflowTracker(paths)
-    runs = tracker.list_runs(direction=direction, top=top)
-    typer.echo(
-        json.dumps(
-            [
-                {
-                    "experiment_id": r.experiment_id,
-                    "score": r.score,
-                    "metric": r.metric,
-                    "direction": r.direction,
-                    "status": r.status,
-                    "run_id": r.run_id,
-                    "git_commit": r.git_commit,
-                    "duration_seconds": r.duration_seconds,
-                }
-                for r in runs
-            ],
             ensure_ascii=False,
             indent=2,
         )

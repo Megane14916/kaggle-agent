@@ -1,7 +1,13 @@
 """Trusted admission gate compatible with `humanfia/flame-chase` `_fixed_interrupt.evaluator`.
 
-All gate control files (control key, turn journal, ledger, candidates) must live
-outside the AI workspace directory.
+Security boundary:
+- Direct agent `POST /submit` is disabled (`403`) so un-evaluated forged OOF CSVs cannot
+  enter the fixed-k ledger.
+- Only `POST /evaluate` executes the submitted script under the configured isolation policy,
+  validates every fold & OOF with trusted metrics, commits to MLflow, admits the OOF into
+  the ledger, and returns structured CV feedback (while keeping `mle-submissions.jsonl` and
+  `flame-chase`'s review ballot blind).
+- `GET /feedback` exposes trusted CV feedback history for Researcher sessions.
 """
 
 from __future__ import annotations
@@ -30,7 +36,13 @@ from kaggle_agent.evaluation.contract import (
     validate_prediction_df,
 )
 from kaggle_agent.evaluation.metrics import get_metric
-from kaggle_agent.state import CompetitionPaths, atomic_write_json
+from kaggle_agent.state import (
+    CompetitionPaths,
+    append_jsonl,
+    atomic_write_json,
+    read_jsonl,
+    utc_now_iso,
+)
 
 
 class GateError(RuntimeError):
@@ -80,6 +92,10 @@ class GatePaths:
         return self.root / "scores.jsonl"
 
     @property
+    def feedback_file(self) -> Path:
+        return self.root / "cv_feedback.jsonl"
+
+    @property
     def candidates_dir(self) -> Path:
         return self.root / "mle-candidates"
 
@@ -99,6 +115,8 @@ def prepare_gate_paths(
     colab_executable: str = "colab",
     colab_auth: str = "adc",
     max_experiment_minutes: int = 20,
+    isolation_mode: str = "auto",
+    allow_unisolated_eval: bool = True,
 ) -> GatePaths:
     """Create isolated gate control directory strictly outside the AI workspace."""
     resolved_gate = gate_dir.resolve()
@@ -133,6 +151,7 @@ def prepare_gate_paths(
             "competition_root": str(competition_paths.root.resolve()),
             "ledger_file": str(gp.ledger_file),
             "scores_file": str(gp.scores_file),
+            "feedback_file": str(gp.feedback_file),
             "candidates_dir": str(gp.candidates_dir),
             "feedback_mode": "blind",
             "submission_limit": None,
@@ -141,6 +160,8 @@ def prepare_gate_paths(
             "colab_executable": colab_executable,
             "colab_auth": colab_auth,
             "timeout_seconds": float(max_experiment_minutes * 60),
+            "isolation_mode": isolation_mode,
+            "allow_unisolated_eval": allow_unisolated_eval,
         },
     )
     return gp
@@ -165,6 +186,9 @@ class KaggleGateState:
         self.metric_spec = get_metric(self.contract.metric)
         self.ledger_file = Path(config["ledger_file"])
         self.scores_file = Path(config["scores_file"])
+        self.feedback_file = Path(
+            config.get("feedback_file", self.scores_file.with_name("cv_feedback.jsonl"))
+        )
         self.candidates_dir = Path(config["candidates_dir"])
         self.records: list[dict[str, Any]] = _read_ledger(self.ledger_file)
         self._hashes: set[str] = {str(r["artifact_sha256"]) for r in self.records}
@@ -234,7 +258,7 @@ class KaggleGateState:
             handle.flush()
 
     def public_record(self, record: dict[str, Any]) -> dict[str, Any]:
-        # Blind feedback: never expose the score to the agent plane.
+        # Keep flame-chase's internal admission ledger blind for review fairness.
         return {
             "submission_id": record["submission_id"],
             "sequence": record["sequence"],
@@ -254,15 +278,28 @@ class KaggleGateState:
         self._append_flowbench_score(record)
         return self.public_record(record)
 
-    def evaluate_and_submit(self, script_path: Path, *, script_name: str = "train.py") -> dict:
-        """Run evaluation on the trusted host (Local or reused Colab VM), log MLflow, submit OOF."""
+    def feedback_history(self) -> list[dict[str, Any]]:
+        return read_jsonl(self.feedback_file)
+
+    def _record_feedback(self, entry: dict[str, Any]) -> dict[str, Any]:
+        payload = {"timestamp": utc_now_iso(), **entry}
+        append_jsonl(self.feedback_file, payload)
+        return payload
+
+    def evaluate_and_submit(
+        self,
+        script_path: Path,
+        *,
+        script_name: str = "train.py",
+        hypothesis: str | None = None,
+        change_summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Run isolated evaluation (Local or reused Colab VM), log MLflow, admit OOF, return CV."""
         from kaggle_agent.adapters.colab import ColabAdapter
         from kaggle_agent.evaluation.contract import sha256_file
         from kaggle_agent.evaluation.runner import LocalEvaluator
         from kaggle_agent.state import record_event
 
-        # Enforce duplicate-hash/turn-cap checks before spending compute?
-        # Turn cap is checked by authorize() on submit; pre-check active turn status safely.
         status = self.turn_status()  # type: ignore[attr-defined]
         if status.get("closed") or status.get("exhausted"):
             raise OverflowError("turn closed or submission limit reached")
@@ -282,34 +319,72 @@ class KaggleGateState:
             timeout_seconds=float(self.config.get("timeout_seconds", 1200.0)),
             colab_adapter=colab_adapter,
             colab_session=colab_session if colab_adapter is not None else None,
+            isolation_mode=self.config.get("isolation_mode", "auto"),
+            allow_unisolated_eval=bool(self.config.get("allow_unisolated_eval", True)),
         )
-        # Execute outside self.lock so /turn/status polling stays non-blocking.
-        eval_result = evaluator.run_experiment(
-            script_path,
-            hypothesis=f"gate-submitted:{script_name}",
-        )
+        try:
+            eval_result = evaluator.run_experiment(
+                script_path,
+                hypothesis=hypothesis or f"gate-submitted:{script_name}",
+                change_summary=change_summary,
+            )
+        except Exception as exc:
+            self._record_feedback(
+                {
+                    "status": "failed",
+                    "script_name": script_name,
+                    "error": str(exc)[:500],
+                }
+            )
+            raise
+
         oof_path = self.comp_paths.sessions / "evaluations" / eval_result.experiment_id / "oof.csv"
         oof_hash = sha256_file(oof_path)
-        with self.lock:
-            pub = self.submit(oof_path, oof_hash)
+        try:
+            with self.lock:
+                pub = self.submit(oof_path, oof_hash)
+        except Exception as exc:
+            self._record_feedback(
+                {
+                    "experiment_id": eval_result.experiment_id,
+                    "status": "rejected",
+                    "cv_score": eval_result.score,
+                    "error": str(exc)[:500],
+                }
+            )
+            raise
+
         record_event(
             self.comp_paths,
             "gate.accepted",
             experiment_id=eval_result.experiment_id,
             details={"submission_id": pub.get("submission_id")},
         )
-        return {
-            **pub,
+        feedback = {
             "experiment_id": eval_result.experiment_id,
+            "status": "accepted",
+            "submission_id": pub.get("submission_id"),
+            "metric": eval_result.metric,
+            "direction": eval_result.direction,
+            "cv_score": eval_result.score,
+            "fold_scores": eval_result.fold_scores,
+            "fold_std": eval_result.fold_std,
+            "best_score_before": eval_result.best_score_before,
+            "best_score_after": eval_result.best_score_after,
+            "delta_from_best": eval_result.delta_from_best,
+            "improved": eval_result.improved,
+            "duration_seconds": eval_result.duration_seconds,
+            "isolation_level": eval_result.isolation_level,
             "backend": eval_result.backend,
             "colab_session": eval_result.colab_session,
         }
+        self._record_feedback(feedback)
+        return feedback
 
 
 def create_base_module_file(eval_config_file: Path, dest_file: Path) -> Path:
     """Write a minimal Python module loaded via `--base` by `_fixed_interrupt.evaluator`."""
     content = f'''"""Generated base module for flame-chase _fixed_interrupt.evaluator."""
-import hashlib
 import json
 import tempfile
 from http import HTTPStatus
@@ -339,9 +414,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self._send(HTTPStatus.OK, {{"ok": True}})
             return
+        if self.path == "/feedback":
+            self._send(HTTPStatus.OK, {{"experiments": _STATE.feedback_history()}})
+            return
         self._send(HTTPStatus.NOT_FOUND, {{"error": "not_found"}})
 
     def do_POST(self):
+        if self.path == "/submit":
+            # Prevent un-evaluated forged OOF CSVs from entering the fixed-k ledger.
+            self._send(
+                HTTPStatus.FORBIDDEN,
+                {{"error": "direct_submit_disabled_use_evaluate"}},
+            )
+            return
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > 100 * 1024 * 1024:
             self._send(HTTPStatus.BAD_REQUEST, {{"error": "invalid_content_length"}})
@@ -356,13 +441,16 @@ class Handler(BaseHTTPRequestHandler):
                 res = _STATE.validate(tmp)
                 code = HTTPStatus.OK if res["valid"] else HTTPStatus.BAD_REQUEST
                 self._send(code, res)
-            elif self.path == "/submit":
-                digest = hashlib.sha256(data).hexdigest()
-                res = _STATE.submit(tmp, digest)
-                self._send(HTTPStatus.OK, res)
             elif self.path == "/evaluate":
                 script_name = self.headers.get("X-Script-Name", "train.py")
-                res = _STATE.evaluate_and_submit(tmp, script_name=script_name)
+                hypothesis = self.headers.get("X-Hypothesis")
+                change_summary = self.headers.get("X-Change-Summary")
+                res = _STATE.evaluate_and_submit(
+                    tmp,
+                    script_name=script_name,
+                    hypothesis=hypothesis,
+                    change_summary=change_summary,
+                )
                 self._send(HTTPStatus.OK, res)
             else:
                 self._send(HTTPStatus.NOT_FOUND, {{"error": "not_found"}})
@@ -494,17 +582,46 @@ def submit_to_gate_route(route_file: Path, artifact_path: Path, timeout: float =
 
 
 def evaluate_script_via_gate_route(
-    route_file: Path, script_path: Path, timeout: float = 1200.0
+    route_file: Path,
+    script_path: Path,
+    *,
+    hypothesis: str | None = None,
+    change_summary: str | None = None,
+    timeout: float = 1200.0,
 ) -> dict:
     """Send a training script to the trusted gate's `/evaluate` endpoint using `route.json`."""
+    headers = {"X-Script-Name": script_path.name}
+    if hypothesis:
+        headers["X-Hypothesis"] = hypothesis[:200]
+    if change_summary:
+        headers["X-Change-Summary"] = change_summary[:200]
     return _post_file_to_gate_route(
         route_file=route_file,
         endpoint="/evaluate",
         file_path=script_path,
         content_type="text/x-python",
-        extra_headers={"X-Script-Name": script_path.name},
+        extra_headers=headers,
         timeout=timeout,
     )
+
+
+def fetch_feedback_via_gate_route(route_file: Path, timeout: float = 15.0) -> dict:
+    """Fetch trusted CV feedback history from the gate's `GET /feedback` endpoint."""
+    if not route_file.is_file():
+        raise FileNotFoundError(f"Gate route file not found: {route_file}")
+    route = json.loads(route_file.read_text(encoding="utf-8"))
+    url = urlsplit(route["url"])
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
+    try:
+        conn.request("GET", "/feedback", headers={"X-Turn-Token": route["token"]})
+        response = conn.getresponse()
+        raw = response.read(4 * 1024 * 1024 + 1)
+        payload = json.loads(raw.decode("utf-8"))
+        if not (200 <= response.status < 300):
+            raise GateError(f"Gate feedback request failed ({response.status}): {payload}")
+        return payload
+    finally:
+        conn.close()
 
 
 def _post_file_to_gate_route(

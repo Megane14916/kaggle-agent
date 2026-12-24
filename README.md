@@ -209,10 +209,23 @@ uv run --no-sync kaggle-agent explore <slug> \
 
 ### 提出監査・診断・レポートの検証実績
 
-- `doctor --check-colab`: Python `3.12.16` / `git` / `uv` / `uvx` / `agy 1.6.4` / `Kaggle CLI 2.2.6` / `colab 0.8.0` / 書き込み権限 / `flame-chase` / 安全ポリシー（`auto_submit=False`, `test.allow_model_fallback=False`） / Colab 残高（`199.99 CU`, `active_sessions=[]`）の全 11 項目が `ok: true`。
-- `submit`（`--approve` なし）: 実 `house-prices` の `sample_submission.csv`（1459 行）に対して厳密監査を通過し、SHA-256 付きで `status: "APPROVAL_REQUIRED", submitted: false` を返却（承認なし提出・重複送信・通信断後の盲目再送を防止）。
+- `doctor --check-colab`: Python `3.12.16` / `git` / `uv` / `uvx` / `agy 1.6.4` / `Kaggle CLI 2.2.6` / `colab 0.8.0` / 書き込み権限 / `flame-chase` / 安全ポリシー（`auto_submit=False`, `test.allow_model_fallback=False`, `test.allow_gpu=False`, `prod.allow_unisolated_eval=False`） / Colab 残高（`199.99 CU`, `active_sessions=[]`）が `ok: true`。
+- **隔離状態の正直な検出**: 現在の WSL2 には `bwrap` / 稼働中 `docker` がないため、`doctor` は `isolation: ok=false, level=restricted_env, strong=False` を明示表示します。`prod` プロファイルは `allow_unisolated_eval=False` のため、OS サンドボックス/コンテナなしでの本番ローカル評価を拒否します。
+- **NVIDIA Kaggle 統合**: `config.toml` の `[research].nvidia_kaggle_path` を設定すると公式 MIT スクリプト（`fetch_competition_info`, `fetch_dataset_info`, `fetch_leaderboard_writeups`, `discussion_ingest/query`, `kernel_ingest/query`）を呼び出し、`untrusted: true` + 出典 URL + 取得日時付きで保存します。未設定時は `doctor` が `nvidia_kaggle: ok=false` を表示し、Kaggle CLI `topics` フォールバックを使用します。
+- `submit`（`--approve` なし）: 実 `house-prices` の `sample_submission.csv`（1459 行）に対して厳密監査を通過し、SHA-256 付きで `status: "APPROVAL_REQUIRED", submitted: false` を返却（`submission.lock` 排他制御・`approved_sha256` 検証・`numAllowedNow` 不明時拒否・`max_submissions_per_session` 制限・MLflow/契約バージョン/成果物ハッシュ検証・通信断後の盲目再送防止を実装）。
 - `report`: MLflow 正本・制御状態・提出履歴から日本語 Markdown レポートを生成。
+
+### セキュリティ境界・予算制御・CV フィードバックの主要仕様
+
+- **予算管理（`budget.py`）**: `max_agent_invocations`（Strategist / HMA turns / Knowledge / auto-contract を合算）、`max_duration_minutes`、`max_session_cu`、`max_competition_cu`、`max_experiment_minutes`（全 fold 合計の wall-clock 上限）、`finalize_reserve_minutes` を実行制御へ接続。`test` プロファイルは明示的な `--allow-gpu` なしで GPU を確保しない。CU が実測不能な場合は保守的推定レートを使用する。
+- **評価ゲート境界（`gate.py` / `isolation.py`）**: 直接 `POST /submit` による未評価 OOF 投入を `403` で遮断し、`POST /evaluate` のみ受理。ローカル実行は `bwrap` / `docker` が利用可能ならコンテナ隔離を使用し、未導入時は環境変数サニタイズのみの `restricted_env`（本番非推奨）として記録する。Colab 上では分割元データを `_trusted_split/` に置き、学習 subprocess から秘密環境変数を除去する（ただし同一 VM ユーザー権限の制約は残る）。
+- **CV フィードバック**: `flame-chase` の内部盲目台帳（`mle-submissions.jsonl` / `GET /scores` -> `403`）は維持しつつ、`POST /evaluate` 応答および `GET /feedback` で信頼側の `cv_score`, `fold_scores`, `fold_std`, `best_score_before`, `best_score_after`, `delta_from_best`, `improved`, `duration_seconds`, 失敗理由を Researcher へ返却。
+- **評価契約自動生成・データ整合性**: `kaggle-agent run <slug>` で `propose_and_create_contract()` が概要・評価・列情報から契約候補を生成し、プログラム側で検証して固定（`kfold` / `stratified_kfold` / `group_kfold` 対応。非対応タスクは停止）。`verify_contract_integrity()` は `data/` 内の実ファイルを再ハッシュして改ざんを検出する。
+- **複数ファイル再現性・MLflow 正本復旧**: 評価ごとに `source_bundle.tar.gz`（未コミット変更含む `src/` 一式）・`environment.json`・`git_diff.patch`・`artifact_manifest.json` を MLflow へ保存。再開時は現行 `validation_version` に一致する MLflow 履歴から研究最高スコアと提出可能最高候補（`test_preds.csv` あり）を別管理で再構築し、所有済み残存 Colab VM のみを停止する。
+- **外側戦略ループ & リーダーボード**: `run` / `resume` / `explore` は単一の `run_resume_segment()` を共有し、停滞検知（`stagnation_experiments`）→ Strategist → 固定時間区間 HMA → 知識整理 → チェックポイントを総時間予算内で繰り返す。公式メダル境界（Gold/Silver/Bronze）はメダル対象コンペでのみ算出する。
+- **制約**: PC 突然停止時の Colab 即時解放は保証できないため、次回 `reconcile` / `resume` で所有セッションのみ照合・停止する。`hmz` 実行は `hmz==0.4.5`、`flame-chase` は `37ba49f0257919e535c05675b1390878e7a1c6b9` を基準に固定している。
 
 ## 次のステップ
 
-- 練習コンペおよび規約適合の開催中メダル対象コンペで、単一エージェント・HMA・戦略/記憶層付き HMA の同一予算比較評価を実施する。
+- 必要に応じて WSL2 へ `bwrap`（または Docker Desktop 起動）と `NVIDIA/nvidia-kaggle` チェックアウトを配置し、実環境での統合検証（隔離実行・`NVIDIA` 調査・実 `run <slug>` 自動評価契約・複数区間ループ・CV フィードバックを活用した改善）を実施する。
+- 上記の実環境確認後、Phase 5（練習コンペおよび規約適合の開催中メダル対象コンペでの同一予算比較評価）へ進む。

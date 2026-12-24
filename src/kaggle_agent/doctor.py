@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from kaggle_agent.adapters.colab import ColabAdapter, ColabCliError
+from kaggle_agent.adapters.nvidia_kaggle import NvidiaKaggleAdapter
 from kaggle_agent.config import AppConfig
+from kaggle_agent.isolation import IsolationError, resolve_isolation
 
 
 def _probe_version(executable: str, args: list[str]) -> tuple[bool, str]:
@@ -76,7 +78,31 @@ def run_doctor(
         "ok": (not cfg.submission.auto_submit) and (not cfg.profiles.test.allow_model_fallback),
         "detail": (
             f"auto_submit={cfg.submission.auto_submit}, "
-            f"test.allow_model_fallback={cfg.profiles.test.allow_model_fallback}"
+            f"test.allow_model_fallback={cfg.profiles.test.allow_model_fallback}, "
+            f"test.allow_gpu={cfg.profiles.test.allow_gpu}, "
+            f"prod.allow_unisolated_eval={cfg.profiles.prod.allow_unisolated_eval}"
+        ),
+    }
+
+    try:
+        iso_plan = resolve_isolation(cfg.compute.isolation_mode, allow_unisolated=True)
+        checks["isolation"] = {
+            "ok": iso_plan.strong_isolation,
+            "detail": (
+                f"level={iso_plan.level}, strong={iso_plan.strong_isolation}"
+                + (f" ({iso_plan.warning})" if iso_plan.warning else "")
+            ),
+        }
+    except IsolationError as exc:
+        checks["isolation"] = {"ok": False, "detail": str(exc)}
+
+    nv_adapter = NvidiaKaggleAdapter(skill_repo_path=cfg.research.nvidia_kaggle_path)
+    checks["nvidia_kaggle"] = {
+        "ok": nv_adapter.is_available(),
+        "detail": (
+            str(nv_adapter.scripts_dir)
+            if nv_adapter.is_available()
+            else "not configured (using Kaggle CLI topics fallback)"
         ),
     }
 
@@ -96,5 +122,6 @@ def run_doctor(
         except ColabCliError as exc:
             checks["colab_usage"] = {"ok": False, "detail": str(exc)[:300]}
 
-    overall_ok = all(entry["ok"] for key, entry in checks.items() if key != "flame_chase")
+    non_blocking = {"flame_chase", "nvidia_kaggle", "isolation"}
+    overall_ok = all(entry["ok"] for key, entry in checks.items() if key not in non_blocking)
     return {"ok": overall_ok, "checks": checks}

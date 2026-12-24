@@ -172,6 +172,11 @@ class KaggleAdapter:
         )
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
+    def topics(self, slug_or_url: str, *, page_size: int = 20) -> list[dict[str, Any]]:
+        slug = normalize_slug(slug_or_url)
+        rows = self._run_json(["competitions", "topics", slug, "--page-size", str(page_size)])
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
     def submit(self, slug_or_url: str, file_path: Path, message: str) -> str:
         """Submit a pre-audited CSV file to Kaggle. Caller must enforce explicit approval."""
         slug = normalize_slug(slug_or_url)

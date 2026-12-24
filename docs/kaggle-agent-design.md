@@ -1,6 +1,6 @@
 # Kaggle Autonomous Research Pipeline — 設計書
 
-- 状態：実装前の設計（v0.1）
+- 状態：実装済み（v0.2 — 安全境界・予算・CV フィードバック・自動契約・外側戦略ループ反映）
 - 更新日：2026-12-24
 - 想定環境：Windows 11 / WSL2、Google AI Pro、Antigravity CLI
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kaggle_agent.config import TestProfileConfig
+from kaggle_agent.budget import SessionBudgetTracker
+from kaggle_agent.config import AgentProfileConfig
+from kaggle_agent.state import atomic_write_json
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -23,11 +27,7 @@ class ModelPolicyViolationError(HumanizeError):
 
 
 def format_agy_agent_spec(model_slug: str) -> str:
-    """Format an explicit `agy` agent spec for `hmz`.
-
-    Antigravity CLI encodes thinking levels inside model slugs (e.g. `gemini-4-hydrogen-low`)
-    and rejects a duplicate `--effort` flag, so `:auto` tells `hmz` not to append `--effort`.
-    """
+    """Format an explicit `agy` agent spec for `hmz` (appends `:auto` to avoid duplicate flag)."""
     cleaned = model_slug.strip()
     if not cleaned:
         raise ValueError("Model slug must not be empty.")
@@ -76,6 +76,67 @@ def _default_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProce
     return subprocess.run(argv, check=False, capture_output=True, text=True, **kwargs)
 
 
+def _run_managed_process(
+    argv: list[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    pid_file: Path | None,
+) -> subprocess.CompletedProcess[str]:
+    """Spawn `hmz` in its own process group so `stop` can terminate the entire tree."""
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kwargs)
+    if pid_file is not None:
+        atomic_write_json(pid_file, {"pid": proc.pid, "pgid": proc.pid})
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout=stdout, stderr=stderr)
+    except subprocess.TimeoutExpired:
+        terminate_process_group(proc.pid)
+        stdout, stderr = proc.communicate(timeout=10.0)
+        return subprocess.CompletedProcess(argv, 124, stdout=stdout, stderr=stderr)
+    finally:
+        if pid_file is not None:
+            pid_file.unlink(missing_ok=True)
+
+
+def terminate_process_group(pid: int, *, grace_seconds: float = 5.0) -> bool:
+    """Send SIGTERM then SIGKILL to a process group (POSIX) or process (Windows)."""
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "posix":
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    if os.name == "posix":
+        import time
+
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return True
+
+
 @dataclass(frozen=True)
 class FixedKRunResult:
     exit_code: int
@@ -91,15 +152,17 @@ class FixedKRunResult:
 
 @dataclass
 class HumanizeAdapter:
-    """Invokes `hmz` via `uvx --python '>=3.13' hmz` without forking `humanize` or `flame-chase`."""
+    """Invokes pinned `hmz` via `uvx --python '>=3.13' hmz==<ver>` without forking OSS."""
 
     flame_chase_path: Path
     uvx_executable: str = "uvx"
+    hmz_version: str | None = "0.4.5"
     python_constraint: str = ">=3.13"
-    runner: CommandRunner = _default_runner
+    runner: CommandRunner | None = None
 
     def _base_cmd(self) -> list[str]:
-        return [self.uvx_executable, "--python", self.python_constraint, "hmz"]
+        pkg = f"hmz=={self.hmz_version}" if self.hmz_version else "hmz"
+        return [self.uvx_executable, "--python", self.python_constraint, pkg]
 
     def _flow_ref(self) -> str:
         return f"{self.flame_chase_path.resolve()}:flame_chase"
@@ -164,6 +227,7 @@ class HumanizeAdapter:
         flow_args: list[str],
         timeout_seconds: float = 60.0,
     ) -> dict[str, Any]:
+        run_fn = self.runner or _default_runner
         argv = [
             *self._base_cmd(),
             "flows",
@@ -174,7 +238,7 @@ class HumanizeAdapter:
             *flow_args,
             "--json",
         ]
-        proc = self.runner(argv, timeout=timeout_seconds)
+        proc = run_fn(argv, timeout=timeout_seconds)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise HumanizeError(f"`hmz flows check` failed (rc={proc.returncode}): {detail}")
@@ -198,21 +262,31 @@ class HumanizeAdapter:
         cleanup_reserve_seconds: float,
         rest_seconds: float = 1.0,
         poll_seconds: float = 0.5,
-        test_profile: TestProfileConfig | None = None,
+        profile: AgentProfileConfig | None = None,
+        test_profile: AgentProfileConfig | None = None,
+        budget: SessionBudgetTracker | None = None,
+        pid_file: Path | None = None,
+        max_expected_turns: int = 2,
     ) -> FixedKRunResult:
-        if test_profile is not None:
-            if test_profile.allow_model_fallback:
-                raise ModelPolicyViolationError("test profile forbids model fallback.")
-            allowed = {test_profile.agy_model, test_profile.agy_secondary_model}
+        active_profile = profile or test_profile
+        if active_profile is not None:
+            if active_profile.allow_model_fallback:
+                raise ModelPolicyViolationError("Active profile forbids model fallback.")
+            allowed = active_profile.allowed_agy_models
             verify_models_allowed([first_model, second_model], allowed)
-            max_secs = test_profile.max_duration_minutes * 60
+            max_secs = active_profile.max_duration_minutes * 60
             if active_time_limit_seconds > max_secs:
                 raise HumanizeError(
                     f"active_time_limit_seconds ({active_time_limit_seconds}) exceeds "
-                    f"test profile limit ({max_secs}s)."
+                    f"profile limit ({max_secs}s)."
                 )
         else:
             allowed = {first_model, second_model}
+
+        # Reserve worst-case turns + optional review turn inside the shared AI budget tracker.
+        reserved = max(1, max_expected_turns)
+        if budget is not None:
+            budget.reserve_agent_invocations(reserved, role="hma_fixed_k")
 
         flow_args = self.build_fixed_k_args(
             first_model=first_model,
@@ -228,7 +302,7 @@ class HumanizeAdapter:
             rest_seconds=rest_seconds,
             poll_seconds=poll_seconds,
         )
-        # Validate configuration before spending any agent invocations.
+        # Validate configuration before spawning any agent session.
         self.check_fixed_k(workspace=workspace, flow_args=flow_args)
 
         argv = [
@@ -241,7 +315,15 @@ class HumanizeAdapter:
             task_prompt,
         ]
         timeout_seconds = active_time_limit_seconds + 120.0
-        proc = self.runner(argv, cwd=str(workspace.resolve()), timeout=timeout_seconds)
+        if self.runner is not None:
+            proc = self.runner(argv, cwd=str(workspace.resolve()), timeout=timeout_seconds)
+        else:
+            proc = _run_managed_process(
+                argv,
+                cwd=workspace.resolve(),
+                timeout=timeout_seconds,
+                pid_file=pid_file,
+            )
 
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / "hmz_exec.ndjson").write_text(proc.stdout or "", encoding="utf-8")
@@ -260,9 +342,30 @@ class HumanizeAdapter:
         if (run_dir / "review.json").is_file():
             review_data = json.loads((run_dir / "review.json").read_text(encoding="utf-8"))
 
+        # Reconcile actual turn + review invocations against the pre-reserved budget.
+        actual_invocations = len(summary["sessions_seen"])
+        if budget is not None and actual_invocations < reserved:
+            budget.refund_agent_invocations(reserved - actual_invocations, role="hma_fixed_k")
+        elif budget is not None and actual_invocations > reserved:
+            # Record overage so subsequent stages cannot exceed the total limit.
+            try:
+                budget.reserve_agent_invocations(
+                    actual_invocations - reserved, role="hma_fixed_k_overage"
+                )
+            except Exception:
+                pass
+
+        raw_status = str(result_data.get("status", ""))
+        if proc.returncode != 0:
+            status = "failed"
+        elif not raw_status:
+            status = "failed"
+        else:
+            status = raw_status
+
         return FixedKRunResult(
             exit_code=proc.returncode,
-            status=str(result_data.get("status", "failed" if proc.returncode != 0 else "unknown")),
+            status=status,
             accepted=int(result_data.get("accepted", 0)),
             turns=int(result_data.get("turns", len(turns_data))),
             selected_submission_id=result_data.get("selected_submission_id"),

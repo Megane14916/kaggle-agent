@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from kaggle_agent.state import (
     latest_experiment_statuses,
     load_competition_metadata,
     load_pipeline_state,
+    read_jsonl,
     save_pipeline_state,
     utc_now_iso,
 )
@@ -39,12 +41,19 @@ def render_status_md(
     *,
     statuses: dict[str, str],
     top_runs: list[LoggedRun],
+    recent_runs: list[LoggedRun] | None = None,
+    failed_events: list[dict[str, Any]] | None = None,
 ) -> str:
     """Deterministically generate STATUS.md from factual state and MLflow runs."""
     best_line = (
         f"{state.best_experiment_id} "
         f"({state.best_metric}: {state.best_score:.6f}, {state.best_direction})"
         if state.best_experiment_id and state.best_score is not None
+        else "なし"
+    )
+    sub_best_line = (
+        f"{state.best_submittable_experiment_id} ({state.best_submittable_score:.6f})"
+        if state.best_submittable_experiment_id and state.best_submittable_score is not None
         else "なし"
     )
     committed = sum(1 for s in statuses.values() if s == "COMMITTED")
@@ -54,8 +63,12 @@ def render_status_md(
     lines = [
         f"# STATUS: {metadata.slug}",
         "",
+        "（このファイルはプログラムが事実情報から自動生成します。AI 要約ではありません。）",
+        "",
         f"- フェーズ: {state.phase}",
-        f"- 最高 CV: {best_line}",
+        f"- 最高 CV（研究）: {best_line}",
+        f"- 最高 CV（提出可能・test予測あり）: {sub_best_line}",
+        f"- 評価契約バージョン: {state.best_validation_version or '未確定'}",
         f"- 次回実験番号: exp-{state.next_experiment_seq:05d}",
         f"- 実験件数: 合計 {len(statuses)} / 完了 {committed} / 失敗 {failed} / 中断 {interrupted}",
         f"- 締切: {metadata.deadline or 'unknown'}",
@@ -72,17 +85,31 @@ def render_status_md(
         f"- 外部情報更新日時 (UTC): {metadata.last_refreshed_at or metadata.fetched_at}",
         f"- 更新日時 (UTC): {utc_now_iso()}",
         "",
-        "## 上位実験（MLflow 正本）",
+        "## 上位実験（MLflow 正本・観測事実）",
         "",
     ]
     if top_runs:
         for run in top_runs:
             dur = f"{run.duration_seconds:.1f}s" if run.duration_seconds is not None else "unknown"
+            sub = "testあり" if run.has_test_preds else "testなし"
+            hyp = f" | 仮説: {run.hypothesis}" if run.hypothesis else ""
             lines.append(
-                f"- `{run.experiment_id}`: {run.metric}={run.score:.6f} ({run.direction}, {dur})"
+                f"- `{run.experiment_id}`: {run.metric}={run.score:.6f} "
+                f"({run.direction}, {dur}, {sub}){hyp}"
             )
     else:
         lines.append("- （完了済み実験なし）")
+
+    if recent_runs:
+        lines.extend(["", "## 最近の実験（改善なし含む・MLflow 正本）", ""])
+        for run in recent_runs:
+            lines.append(f"- `{run.experiment_id}`: {run.metric}={run.score:.6f}")
+
+    if failed_events:
+        lines.extend(["", "## 最近の失敗・中断イベント", ""])
+        for ev in failed_events[-5:]:
+            msg = str(ev.get("details", {}).get("message", ""))[:160]
+            lines.append(f"- `{ev.get('experiment_id')}` status=`{ev.get('status')}` {msg}")
     lines.append("")
     return "\n".join(lines)
 
@@ -93,12 +120,30 @@ def refresh_status_md(paths: CompetitionPaths, *, top_n: int = 10) -> str:
     state = load_pipeline_state(paths)
     statuses = latest_experiment_statuses(paths)
     top_runs: list[LoggedRun] = []
+    recent_runs: list[LoggedRun] = []
     if paths.mlflow_db.is_file():
-        direction = (
-            load_validation_contract(paths).direction if paths.validation_file.is_file() else None
-        )
-        top_runs = MLflowTracker(paths).list_runs(direction=direction, top=top_n)
-    content = render_status_md(metadata, state, statuses=statuses, top_runs=top_runs)
+        direction = None
+        version = None
+        if paths.validation_file.is_file():
+            contract = load_validation_contract(paths)
+            direction = contract.direction
+            version = contract.version
+        tracker = MLflowTracker(paths)
+        top_runs = tracker.list_runs(direction=direction, top=top_n, validation_version=version)
+        all_runs = tracker.list_runs(validation_version=version)
+        recent_runs = all_runs[-5:] if all_runs else []
+
+    failed_events = [
+        ev for ev in read_jsonl(paths.events_file) if ev.get("status") in {"FAILED", "INTERRUPTED"}
+    ]
+    content = render_status_md(
+        metadata,
+        state,
+        statuses=statuses,
+        top_runs=top_runs,
+        recent_runs=recent_runs,
+        failed_events=failed_events,
+    )
     atomic_write_text(paths.workspace / "STATUS.md", content)
     return content
 
@@ -111,19 +156,22 @@ def build_bounded_context(
 ) -> str:
     """Build a bounded context snapshot for Strategist / memory summarization.
 
-    Includes only TASK, STATUS, KNOWLEDGE, STRATEGY, HANDOFF, and top MLflow run facts.
+    Includes facts (STATUS, intel manifest) separately from AI summaries (KNOWLEDGE, STRATEGY).
     """
     refresh_status_md(paths, top_n=top_n)
     per_doc_limits = [
-        ("STATUS.md", paths.workspace / "STATUS.md", 4_000),
-        ("STRATEGY.md", paths.workspace / "STRATEGY.md", 5_000),
-        ("HANDOFF.md", paths.workspace / "HANDOFF.md", 4_000),
-        ("KNOWLEDGE.md", paths.workspace / "KNOWLEDGE.md", 8_000),
-        ("TASK.md", paths.workspace / "TASK.md", 10_000),
+        ("STATUS.md (事実・MLflow正本)", paths.workspace / "STATUS.md", 5_000),
+        ("STRATEGY.md (前回方針)", paths.workspace / "STRATEGY.md", 4_500),
+        ("HANDOFF.md (引き継ぎ)", paths.workspace / "HANDOFF.md", 3_500),
+        ("KNOWLEDGE.md (AI整理済み知見)", paths.workspace / "KNOWLEDGE.md", 8_000),
+        ("research/intel_manifest.json (非信頼外部情報)", paths.intel_manifest_file, 2_500),
+        ("TASK.md (概要・規約)", paths.workspace / "TASK.md", 9_000),
     ]
     sections: list[str] = []
     used = 0
     for title, doc_path, limit in per_doc_limits:
+        if not doc_path.is_file() and doc_path == paths.intel_manifest_file:
+            continue
         remaining = max_chars - used
         if remaining <= 200:
             break
@@ -291,3 +339,9 @@ def save_checkpoint(
         artifacts=artifacts,
     )
     return commit_workspace_notes(paths.workspace, commit_message)
+
+
+def dump_intel_summary(paths: CompetitionPaths) -> dict[str, Any] | None:
+    if not paths.intel_manifest_file.is_file():
+        return None
+    return json.loads(paths.intel_manifest_file.read_text(encoding="utf-8"))

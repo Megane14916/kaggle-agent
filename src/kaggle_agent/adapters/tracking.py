@@ -25,6 +25,10 @@ class LoggedRun:
     direction: str
     git_commit: str | None
     duration_seconds: float | None
+    validation_version: int | None = None
+    has_test_preds: bool = False
+    hypothesis: str | None = None
+    change_summary: str | None = None
 
 
 class MLflowTracker:
@@ -108,8 +112,14 @@ class MLflowTracker:
             raise
         return run_id
 
-    def list_runs(self, *, direction: str | None = None, top: int | None = None) -> list[LoggedRun]:
-        """List committed runs, optionally sorted by CV score in optimization direction."""
+    def list_runs(
+        self,
+        *,
+        direction: str | None = None,
+        top: int | None = None,
+        validation_version: int | None = None,
+    ) -> list[LoggedRun]:
+        """List committed runs, optionally filtered by contract version and sorted by CV."""
         runs = self._client.search_runs(
             experiment_ids=[self._mlflow_exp_id],
             filter_string="attributes.status = 'FINISHED'",
@@ -121,17 +131,30 @@ class MLflowTracker:
             tags = run.data.tags
             if "cv_score" not in metrics:
                 continue
+            raw_ver = tags.get("kaggle_agent.validation_version")
+            parsed_ver = int(raw_ver) if raw_ver and raw_ver.isdigit() else None
+            if validation_version is not None and parsed_ver != validation_version:
+                continue
+            exp_id = tags.get("kaggle_agent.experiment_id", run.info.run_name or "")
             run_dir = tags.get("kaggle_agent.direction", "minimize")
+            has_test = (
+                tags.get("kaggle_agent.has_test_preds") == "true"
+                or (self.paths.sessions / "evaluations" / exp_id / "test_preds.csv").is_file()
+            )
             items.append(
                 LoggedRun(
                     run_id=run.info.run_id,
-                    experiment_id=tags.get("kaggle_agent.experiment_id", run.info.run_name or ""),
+                    experiment_id=exp_id,
                     status=tags.get("kaggle_agent.status", run.info.status),
                     score=float(metrics["cv_score"]),
                     metric=tags.get("kaggle_agent.metric", "unknown"),
                     direction=run_dir,
                     git_commit=tags.get("kaggle_agent.git_commit"),
                     duration_seconds=metrics.get("duration_seconds"),
+                    validation_version=parsed_ver,
+                    has_test_preds=has_test,
+                    hypothesis=tags.get("kaggle_agent.hypothesis"),
+                    change_summary=tags.get("kaggle_agent.change_summary"),
                 )
             )
         if direction is not None:

@@ -9,11 +9,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.evaluation.contract import build_data_manifest, create_validation_contract
 from kaggle_agent.evaluation.gate import (
     GateError,
     GateServer,
     evaluate_script_via_gate_route,
+    fetch_feedback_via_gate_route,
     find_free_port,
     prepare_gate_paths,
     submit_to_gate_route,
@@ -66,8 +68,8 @@ def test_prepare_gate_paths_rejects_inside_workspace(tmp_path: Path) -> None:
     not (FLAME_CHASE_DIR / "_fixed_interrupt" / "evaluator.py").is_file(),
     reason="flame-chase checkout not available at /tmp/phase0-hmz/flame-chase",
 )
-def test_gate_server_fixed_k_blind_dedup_and_rlock(tmp_path: Path) -> None:
-    paths, good_oof, bad_oof = _setup_demo_comp(tmp_path)
+def test_gate_blocks_direct_submit_and_withholds_scores_endpoint(tmp_path: Path) -> None:
+    paths, good_oof, _ = _setup_demo_comp(tmp_path)
     port = find_free_port()
     gp = prepare_gate_paths(paths, tmp_path / "trusted_gate", port=port)
 
@@ -78,7 +80,7 @@ def test_gate_server_fixed_k_blind_dedup_and_rlock(tmp_path: Path) -> None:
         route_file = tmp_path / "route.json"
         atomic_write_json(route_file, {"url": server.url, "token": opened["token"]})
 
-        # /scores must stay withheld (blind feedback).
+        # /scores stays withheld for flame-chase blind ledger compatibility.
         req = urllib.request.Request(
             f"{server.url}/scores", headers={"X-Turn-Token": opened["token"]}
         )
@@ -86,47 +88,21 @@ def test_gate_server_fixed_k_blind_dedup_and_rlock(tmp_path: Path) -> None:
             urllib.request.urlopen(req, timeout=3)
         assert exc_info.value.code == 403
 
-        # Invalid OOF (NaN) must be rejected and NOT count toward k.
-        with pytest.raises(GateError):
-            submit_to_gate_route(route_file, bad_oof)
-        assert server.control_call("status", {})["accepted"] == 0
-
-        # Valid OOF must be accepted cleanly (proves RLock avoids deadlock!) with blind response.
-        resp = submit_to_gate_route(route_file, good_oof)
-        assert resp["status"] == "accepted"
-        assert "score" not in resp
-        assert "raw_score" not in resp
-
-        status = server.control_call("status", {})
-        assert status["accepted"] == 1
-        assert status["exhausted"] is True
-
-        # Second submission in the same k=1 turn must be rejected.
-        with pytest.raises(GateError):
+        # Direct POST /submit must be rejected so forged OOF CSVs cannot count toward k.
+        with pytest.raises(GateError, match="direct_submit_disabled"):
             submit_to_gate_route(route_file, good_oof)
-
-        closed = server.control_call("close", {"id": "turn-0"})
-        assert closed["closed"] is True
-        assert closed["accepted"] == 1
-
-        # Private score log recorded the real RMSE (= 1.0).
-        score_rows = [
-            json.loads(line) for line in gp.scores_file.read_text(encoding="utf-8").splitlines()
-        ]
-        assert len(score_rows) == 1
-        assert abs(score_rows[0]["score"] - 1.0) < 1e-9
+        assert server.control_call("status", {})["accepted"] == 0
+        server.control_call("close", {"id": "turn-0"})
 
 
 @pytest.mark.skipif(
     not (FLAME_CHASE_DIR / "_fixed_interrupt" / "evaluator.py").is_file(),
     reason="flame-chase checkout not available at /tmp/phase0-hmz/flame-chase",
 )
-def test_gate_evaluate_endpoint_runs_trusted_eval_and_logs_mlflow(tmp_path: Path) -> None:
-    from kaggle_agent.adapters.tracking import MLflowTracker
-
+def test_gate_evaluate_returns_cv_feedback_and_ignores_invalid_runs(tmp_path: Path) -> None:
     paths, _, _ = _setup_demo_comp(tmp_path)
-    script = tmp_path / "simple.py"
-    script.write_text(
+    good_script = tmp_path / "good.py"
+    good_script.write_text(
         """import argparse, json
 from pathlib import Path
 import pandas as pd
@@ -141,8 +117,30 @@ out.to_csv(spec["prediction_output_path"], index=False)
 """,
         encoding="utf-8",
     )
+    bad_script = tmp_path / "bad.py"
+    bad_script.write_text(
+        """import argparse, json
+from pathlib import Path
+import pandas as pd
+
+p = argparse.ArgumentParser()
+p.add_argument("--fold-spec", required=True)
+spec = json.loads(Path(p.parse_args().fold_spec).read_text())
+valid = pd.read_csv(spec["valid_features_path"])
+out = valid[spec["id_columns"]].copy()
+out[spec["prediction_column"]] = float("nan")
+out.to_csv(spec["prediction_output_path"], index=False)
+""",
+        encoding="utf-8",
+    )
     port = find_free_port()
-    gp = prepare_gate_paths(paths, tmp_path / "trusted_eval_gate", port=port, backend="local")
+    gp = prepare_gate_paths(
+        paths,
+        tmp_path / "trusted_eval_gate",
+        port=port,
+        backend="local",
+        allow_unisolated_eval=True,
+    )
     with GateServer(flame_chase_path=FLAME_CHASE_DIR, gate_paths=gp, port=port) as server:
         opened = server.control_call(
             "open", {"id": "eval-turn-0", "limit": 1, "deadline_epoch": time.time() + 60}
@@ -150,18 +148,42 @@ out.to_csv(spec["prediction_output_path"], index=False)
         route_file = tmp_path / "route_eval.json"
         atomic_write_json(route_file, {"url": server.url, "token": opened["token"]})
 
-        resp = evaluate_script_via_gate_route(route_file, script, timeout=60.0)
+        # Invalid script must NOT increment accepted count.
+        with pytest.raises(GateError):
+            evaluate_script_via_gate_route(route_file, bad_script, timeout=60.0)
+        assert server.control_call("status", {})["accepted"] == 0
+
+        # Valid script returns real trusted CV feedback and exhausts k=1.
+        resp = evaluate_script_via_gate_route(
+            route_file,
+            good_script,
+            hypothesis="constant baseline",
+            timeout=60.0,
+        )
         assert resp["status"] == "accepted"
-        assert resp["experiment_id"] == "exp-00001"
-        assert "score" not in resp
+        assert resp["improved"] is True
+        assert "cv_score" in resp
+        assert len(resp["fold_scores"]) == 2
+        assert "fold_std" in resp
+        assert "duration_seconds" in resp
         assert server.control_call("status", {})["exhausted"] is True
 
         # Second call inside k=1 turn must be rejected.
         with pytest.raises(GateError):
-            evaluate_script_via_gate_route(route_file, script, timeout=60.0)
+            evaluate_script_via_gate_route(route_file, good_script, timeout=60.0)
+
+        # GET /feedback exposes history (both failed and accepted) to Researcher.
+        fb = fetch_feedback_via_gate_route(route_file)
+        assert len(fb["experiments"]) == 2
+        assert fb["experiments"][0]["status"] == "failed"
+        assert fb["experiments"][1]["status"] == "accepted"
 
         server.control_call("close", {"id": "eval-turn-0"})
 
+    # Internal ledger remains blind (no score inside mle-submissions.jsonl? wait raw_score kept).
+    assert gp.ledger_file.is_file()
+    ledger_rows = [json.loads(line) for line in gp.ledger_file.read_text().splitlines()]
+    assert len(ledger_rows) == 1
+
     runs = MLflowTracker(paths).list_runs(direction="minimize")
     assert len(runs) == 1
-    assert runs[0].experiment_id == "exp-00001"

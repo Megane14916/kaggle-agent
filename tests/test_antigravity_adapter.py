@@ -19,7 +19,10 @@ def test_run_headless_rejects_empty_and_disallowed_models() -> None:
         adapter.run_headless(
             "hi",
             model="gemini-4-neon-high",
-            test_profile=TestProfileConfig(),
+            test_profile=TestProfileConfig(
+                agy_model="gemini-4-hydrogen-low",
+                agy_secondary_model="gemini-helium-low",
+            ),
         )
 
 
@@ -44,7 +47,10 @@ def test_run_headless_parses_structured_output_and_enforces_flags(tmp_path: Path
         model="gemini-4-hydrogen-low",
         cwd=tmp_path,
         json_schema={"type": "object"},
-        test_profile=TestProfileConfig(),
+        test_profile=TestProfileConfig(
+            agy_model="gemini-4-hydrogen-low",
+            agy_secondary_model="gemini-helium-low",
+        ),
     )
     assert resp.conversation_id == "conv-123"
     assert resp.structured_output == {"objective": "improve features"}

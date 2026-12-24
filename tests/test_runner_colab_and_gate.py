@@ -49,6 +49,7 @@ class FakeColabAdapter:
         local_valid_pred_out: Path,
         local_test_pred_out: Path | None,
         timeout_seconds: float,
+        source_bundle_path: Path | None = None,
     ) -> None:
         self.fold_calls.append((session_name, fold_idx))
         # Produce deterministic valid predictions from the local trusted folds.

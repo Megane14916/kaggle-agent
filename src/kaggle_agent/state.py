@@ -258,8 +258,35 @@ class CompetitionPaths:
         return self.state / "latest_plan.json"
 
     @property
+    def budget_file(self) -> Path:
+        return self.state / "budget.json"
+
+    @property
+    def lb_history_file(self) -> Path:
+        return self.state / "lb_history.jsonl"
+
+    @property
+    def active_pid_file(self) -> Path:
+        return self.state / "active_process.json"
+
+    @property
     def lock_file(self) -> Path:
-        return self.state / "competition.lock"
+        """Per-evaluation lock (separate from outer run_lock_file to avoid deadlocks)."""
+        return self.state / "eval.lock"
+
+    @property
+    def run_lock_file(self) -> Path:
+        """Outer run/resume single-instance lock."""
+        return self.state / "run.lock"
+
+    @property
+    def submission_lock_file(self) -> Path:
+        """Exclusive lock covering submission audit -> quota -> persist -> submit."""
+        return self.state / "submission.lock"
+
+    @property
+    def intel_manifest_file(self) -> Path:
+        return self.research_dir / "intel_manifest.json"
 
     @property
     def sessions(self) -> Path:
@@ -311,8 +338,11 @@ class PipelineState(BaseModel):
     owned_colab_session: str | None = None
     best_experiment_id: str | None = None
     best_score: float | None = None
+    best_submittable_experiment_id: str | None = None
+    best_submittable_score: float | None = None
     best_metric: str | None = None
     best_direction: Literal["minimize", "maximize"] | None = None
+    best_validation_version: int | None = None
     last_stop_reason: str | None = None
     last_checkpoint_at: str | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -380,5 +410,19 @@ def latest_experiment_statuses(paths: CompetitionPaths) -> dict[str, ExperimentS
 @contextmanager
 def competition_lock(paths: CompetitionPaths) -> Iterator[ProcessLock]:
     lock = ProcessLock(paths.lock_file)
+    with lock:
+        yield lock
+
+
+@contextmanager
+def run_lock(paths: CompetitionPaths) -> Iterator[ProcessLock]:
+    lock = ProcessLock(paths.run_lock_file)
+    with lock:
+        yield lock
+
+
+@contextmanager
+def submission_lock(paths: CompetitionPaths) -> Iterator[ProcessLock]:
+    lock = ProcessLock(paths.submission_lock_file)
     with lock:
         yield lock

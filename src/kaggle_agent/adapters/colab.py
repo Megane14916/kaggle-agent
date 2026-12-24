@@ -133,11 +133,19 @@ class ColabAdapter:
                 )
             args.extend(["--gpu", normalized_gpu])
 
-        self._run(args, timeout=300.0)
+        # Persist ownership BEFORE requesting the VM so a crash mid-provision can still be cleaned.
         if paths is not None:
             state = load_pipeline_state(paths)
             state.owned_colab_session = name
             save_pipeline_state(paths, state)
+            record_event(
+                paths,
+                "colab.provisioning",
+                details={"session_name": name, "gpu": gpu or "CPU"},
+            )
+
+        self._run(args, timeout=300.0)
+        if paths is not None:
             record_event(
                 paths,
                 "colab.provisioned",
@@ -284,10 +292,12 @@ class ColabAdapter:
         local_valid_pred_out: Path,
         local_test_pred_out: Path | None,
         timeout_seconds: float,
+        source_bundle_path: Path | None = None,
     ) -> None:
         """Prepare an isolated fold directory on Colab, run the script with timeout, fetch preds."""
         remote_fold_dir = f"/content/kaggle_agent/{slug}/runs/{exp_id}/fold_{fold_idx}"
         remote_script = f"{remote_fold_dir}/train_script.py"
+        remote_bundle = f"{remote_fold_dir}/source_bundle.tar.gz"
         remote_valid_pred = f"{remote_fold_dir}/valid_preds.csv"
         remote_test_pred = f"{remote_fold_dir}/test_preds.csv"
 
@@ -324,16 +334,26 @@ class ColabAdapter:
             prep_script.unlink(missing_ok=True)
 
         self.upload(session_name, script_path, remote_script)
+        if source_bundle_path is not None and source_bundle_path.is_file():
+            self.upload(session_name, source_bundle_path, remote_bundle)
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
         ) as tf:
             tf.write(
-                "import json, pathlib, subprocess, sys\n"
+                "import json, os, pathlib, subprocess, sys, tarfile\n"
                 "import pandas as pd\n"
                 f"cfg = json.loads({json.dumps(wrapper_payload)!r})\n"
                 "d = pathlib.Path(cfg['remote_fold_dir'])\n"
                 "(d / 'model').mkdir(exist_ok=True)\n"
+                "bundle_path = d / 'source_bundle.tar.gz'\n"
+                "if bundle_path.is_file():\n"
+                "    with tarfile.open(bundle_path, 'r:gz') as tf:\n"
+                "        for m in tf.getmembers():\n"
+                "            bad = m.name.startswith('/') or '..' in m.name.split('/')\n"
+                "            if bad or m.issym() or m.islnk():\n"
+                "                raise ValueError(f'Unsafe archive member: {m.name}')\n"
+                "        tf.extractall(d / 'src', filter='data')\n"
                 "train_df = pd.read_csv(cfg['remote_train_csv'])\n"
                 "folds_df = pd.read_parquet(cfg['remote_folds_parquet'])\n"
                 "fold_col = folds_df['fold'].to_numpy()\n"
@@ -356,9 +376,18 @@ class ColabAdapter:
                 "    spec['test_prediction_output_path'] = None\n"
                 "spec_path = d / 'fold_spec.json'\n"
                 "spec_path.write_text(json.dumps(spec, indent=2), encoding='utf-8')\n"
+                "safe_env = {k: v for k, v in os.environ.items() "
+                "if k in ('PATH','LANG','LC_ALL','TERM','TZ','PYTHONUNBUFFERED')}\n"
+                "safe_env['HOME'] = str(d / '.home')\n"
+                "safe_env['TMPDIR'] = str(d / '.tmp')\n"
+                "(d / '.home').mkdir(exist_ok=True)\n"
+                "(d / '.tmp').mkdir(exist_ok=True)\n"
+                "if (d / 'src').is_dir():\n"
+                "    safe_env['PYTHONPATH'] = str(d / 'src')\n"
                 "proc = subprocess.run(\n"
                 "    [sys.executable, cfg['remote_script'], '--fold-spec', str(spec_path)],\n"
                 "    cwd=str(d),\n"
+                "    env=safe_env,\n"
                 "    capture_output=True,\n"
                 "    text=True,\n"
                 "    timeout=float(cfg['timeout_seconds']),\n"

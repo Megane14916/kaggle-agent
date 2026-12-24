@@ -158,6 +158,7 @@ def initialize_competition(
             "Existing data and history were preserved."
         )
 
+    # Allow safe retry if a previous initialization failed partway before writing pipeline.json.
     paths.ensure_dirs()
     with competition_lock(paths):
         metadata = CompetitionMetadata(slug=slug, fetched_at=utc_now_iso())
@@ -195,7 +196,9 @@ def initialize_competition(
                 metadata.files = adapter.list_files(slug)
 
             if download_data:
-                adapter.download_data(slug, paths.data, unzip=True)
+                already_present = any(p.is_file() for p in paths.data.iterdir())
+                if not already_present:
+                    adapter.download_data(slug, paths.data, unzip=True)
 
         # Build data manifest (hashes empty list if data wasn't downloaded yet).
         build_data_manifest(paths)

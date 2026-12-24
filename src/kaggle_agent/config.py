@@ -59,20 +59,56 @@ class AgentsConfig(BaseModel):
     second: str = "agy"
 
 
-class TestProfileConfig(BaseModel):
+class AgentProfileConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    agy_model: str = "gemini-4-hydrogen-low"
-    agy_secondary_model: str = "gemini-helium-low"
+    agy_model: str = Field(min_length=1)
+    agy_secondary_model: str = Field(min_length=1)
     codex_model: str = "gpt-5.4-mini"
-    codex_reasoning_effort: str = "low"
+    codex_reasoning_effort: Literal["low", "medium", "high"] = "low"
     allow_model_fallback: bool = False
+    allow_gpu: bool = False
+    allow_unisolated_eval: bool = False
     max_agent_invocations: int = Field(default=6, ge=1)
     max_duration_minutes: int = Field(default=10, ge=1)
+
+    @property
+    def allowed_agy_models(self) -> set[str]:
+        return {self.agy_model, self.agy_secondary_model}
+
+
+# Backwards-compatible alias kept for existing imports (note: starts with Test so pytest
+# ignores it only because Pydantic BaseModel defines __init__).
+TestProfileConfig = AgentProfileConfig
 
 
 class ProfilesConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    test: TestProfileConfig = Field(default_factory=TestProfileConfig)
+    test: AgentProfileConfig = Field(
+        default_factory=lambda: AgentProfileConfig(
+            agy_model="gemini-4-hydrogen-low",
+            agy_secondary_model="gemini-helium-low",
+            codex_model="gpt-5.4-mini",
+            codex_reasoning_effort="low",
+            allow_model_fallback=False,
+            allow_gpu=False,
+            allow_unisolated_eval=True,
+            max_agent_invocations=6,
+            max_duration_minutes=10,
+        )
+    )
+    prod: AgentProfileConfig = Field(
+        default_factory=lambda: AgentProfileConfig(
+            agy_model="gemini-4-hydrogen-medium",
+            agy_secondary_model="gemini-helium-medium",
+            codex_model="gpt-5.4-mini",
+            codex_reasoning_effort="medium",
+            allow_model_fallback=False,
+            allow_gpu=True,
+            allow_unisolated_eval=False,
+            max_agent_invocations=100,
+            max_duration_minutes=360,
+        )
+    )
 
 
 class HmaConfig(BaseModel):
@@ -82,6 +118,8 @@ class HmaConfig(BaseModel):
     segment_minutes: int = Field(default=60, ge=1)
     flame_chase_path: Path | None = None
     hmz_executable: str = "uvx"
+    hmz_version: str = "0.4.5"
+    flame_chase_ref: str = "37ba49f0257919e535c05675b1390878e7a1c6b9"
 
 
 class ComputeConfig(BaseModel):
@@ -91,8 +129,10 @@ class ComputeConfig(BaseModel):
     colab_executable: str = "colab"
     colab_auth: Literal["adc", "oauth2"] = "adc"
     stop_on_exit: bool = True
+    allow_estimated_cu: bool = True
     max_session_cu: float = Field(default=15.0, gt=0)
     max_competition_cu: float = Field(default=100.0, gt=0)
+    isolation_mode: Literal["auto", "bwrap", "docker", "restricted_env"] = "auto"
 
 
 class ExecutionConfig(BaseModel):
@@ -107,6 +147,7 @@ class ResearchConfig(BaseModel):
     max_public_notebooks: int = Field(default=10, ge=0)
     max_discussions: int = Field(default=20, ge=0)
     stagnation_experiments: int = Field(default=10, ge=1)
+    nvidia_kaggle_path: Path | None = None
 
 
 class EvaluationConfig(BaseModel):
@@ -133,14 +174,27 @@ class AppConfig(BaseModel):
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     submission: SubmissionConfig = Field(default_factory=SubmissionConfig)
 
+    def get_profile(self, name: Literal["test", "prod"]) -> AgentProfileConfig:
+        if name == "test":
+            return self.profiles.test
+        if name == "prod":
+            return self.profiles.prod
+        raise ValueError(f"Unknown profile: {name!r}")
+
     def resolve_competitions_dir(self, base_dir: Path | None = None) -> Path:
         root = base_dir if base_dir is not None else Path.cwd()
         path = self.paths.competitions_dir
         return path if path.is_absolute() else (root / path).resolve()
 
 
+def _resolve_optional_path(path: Path | None, base_dir: Path) -> Path | None:
+    if path is None or path.is_absolute():
+        return path
+    return (base_dir / path).resolve()
+
+
 def load_config(path: Path | None = None) -> AppConfig:
-    """Load configuration from a TOML file, or return defaults if omitted."""
+    """Load configuration from a TOML file, resolving relative paths against the file's dir."""
     if path is None:
         default_path = Path("config.toml")
         if default_path.is_file():
@@ -152,6 +206,11 @@ def load_config(path: Path | None = None) -> AppConfig:
         raise FileNotFoundError(f"Config file not found: {resolved_path}")
     data = tomllib.loads(resolved_path.read_text(encoding="utf-8"))
     cfg = AppConfig.model_validate(data)
+    base_dir = resolved_path.parent
     if not cfg.paths.competitions_dir.is_absolute():
-        cfg.paths.competitions_dir = (resolved_path.parent / cfg.paths.competitions_dir).resolve()
+        cfg.paths.competitions_dir = (base_dir / cfg.paths.competitions_dir).resolve()
+    cfg.hma.flame_chase_path = _resolve_optional_path(cfg.hma.flame_chase_path, base_dir)
+    cfg.research.nvidia_kaggle_path = _resolve_optional_path(
+        cfg.research.nvidia_kaggle_path, base_dir
+    )
     return cfg

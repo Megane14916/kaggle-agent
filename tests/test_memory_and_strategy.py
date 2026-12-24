@@ -54,7 +54,10 @@ def test_generate_strategy_plan_valid_and_over_budget_fallback(tmp_path: Path) -
         adapter=AntigravityAdapter(runner=ok_runner),
         model="gemini-4-hydrogen-low",
         max_segment_minutes=30,
-        test_profile=TestProfileConfig(),
+        test_profile=TestProfileConfig(
+            agy_model="gemini-4-hydrogen-low",
+            agy_secondary_model="gemini-helium-low",
+        ),
     )
     assert used_ai is True
     assert plan.objective == "特徴量改善"
@@ -79,7 +82,10 @@ def test_generate_strategy_plan_valid_and_over_budget_fallback(tmp_path: Path) -
         adapter=AntigravityAdapter(runner=over_budget_runner),
         model="gemini-4-hydrogen-low",
         max_segment_minutes=30,
-        test_profile=TestProfileConfig(),
+        test_profile=TestProfileConfig(
+            agy_model="gemini-4-hydrogen-low",
+            agy_secondary_model="gemini-helium-low",
+        ),
     )
     assert used_ai2 is False
     assert fb_plan.objective == "特徴量改善"
@@ -109,7 +115,10 @@ def test_update_knowledge_summary_and_checkpoint_commit(tmp_path: Path) -> None:
         paths,
         adapter=AntigravityAdapter(runner=runner),
         model="gemini-4-hydrogen-low",
-        test_profile=TestProfileConfig(),
+        test_profile=TestProfileConfig(
+            agy_model="gemini-4-hydrogen-low",
+            agy_secondary_model="gemini-helium-low",
+        ),
     )
     assert updated is True
     commit = save_checkpoint(

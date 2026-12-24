@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold
 
 from kaggle_agent.evaluation.metrics import Direction, MetricSpec, TaskType, get_metric
 from kaggle_agent.state import CompetitionPaths, atomic_write_json, read_json, utc_now_iso
+
+CvStrategy = Literal["kfold", "stratified_kfold", "group_kfold"]
 
 
 class PredictionValidationError(ValueError):
@@ -78,6 +80,8 @@ class ValidationContract(BaseModel):
     id_columns: list[str] = Field(min_length=1)
     metric: str
     direction: Direction
+    cv_strategy: CvStrategy = "kfold"
+    group_column: str | None = None
     n_splits: int = Field(ge=2)
     train_file: str = "train.csv"
     test_file: str | None = "test.csv"
@@ -86,6 +90,7 @@ class ValidationContract(BaseModel):
     folds_sha256: str = Field(min_length=64, max_length=64)
     data_sha256: str = Field(min_length=64, max_length=64)
     seed: int = 42
+    leakage_notes: list[str] = Field(default_factory=list)
     prediction_column: str = "pred"
     prediction_schema_version: int = 1
 
@@ -100,6 +105,10 @@ class ValidationContract(BaseModel):
             raise ValueError(
                 f"Metric {self.metric!r} is incompatible with task_type {self.task_type!r}."
             )
+        if self.cv_strategy == "group_kfold" and not self.group_column:
+            raise ValueError("group_kfold requires a non-empty group_column.")
+        if self.group_column and self.group_column == self.target:
+            raise ValueError("group_column must not equal target column.")
         return self
 
 
@@ -113,6 +122,9 @@ def create_validation_contract(
     n_splits: int = 5,
     seed: int = 42,
     version: int = 1,
+    cv_strategy: CvStrategy | None = None,
+    group_column: str | None = None,
+    leakage_notes: list[str] | None = None,
     train_file: str = "train.csv",
     test_file: str | None = "test.csv",
     sample_submission_file: str | None = "sample_submission.csv",
@@ -126,15 +138,18 @@ def create_validation_contract(
     if not train_path.is_file():
         raise FileNotFoundError(f"Training file not found: {train_path}")
 
-    if not paths.data_manifest_file.is_file():
-        manifest = build_data_manifest(paths)
-    else:
-        manifest = DataManifest.model_validate(read_json(paths.data_manifest_file))
+    # Always compute manifest over actual current data files.
+    manifest = build_data_manifest(paths)
 
     train_df = pd.read_csv(train_path)
-    missing_cols = [c for c in [*id_columns, target] if c not in train_df.columns]
+    required_cols = [*id_columns, target]
+    if group_column:
+        required_cols.append(group_column)
+    missing_cols = [c for c in required_cols if c not in train_df.columns]
     if missing_cols:
         raise ValueError(f"Missing required columns in {train_file}: {missing_cols}")
+    if target in id_columns:
+        raise ValueError(f"Target column {target!r} must not be in id_columns.")
     if train_df.duplicated(subset=id_columns).any():
         raise ValueError(f"Duplicate ID keys found in {train_file} for columns {id_columns}.")
     if train_df[target].isna().any():
@@ -148,8 +163,33 @@ def create_validation_contract(
                 f"got {sorted(unique_targets)}."
             )
 
+    chosen_strategy: CvStrategy
+    if cv_strategy is not None:
+        chosen_strategy = cv_strategy
+    elif group_column is not None:
+        chosen_strategy = "group_kfold"
+    elif task_type in {"binary", "multiclass"}:
+        chosen_strategy = "stratified_kfold"
+    else:
+        chosen_strategy = "kfold"
+
     folds = np.full(len(train_df), -1, dtype=np.int32)
-    if task_type in {"binary", "multiclass"}:
+    if chosen_strategy == "group_kfold":
+        if not group_column:
+            raise ValueError("group_kfold requires group_column.")
+        groups = train_df[group_column]
+        if groups.isna().any():
+            raise ValueError(f"group_column {group_column!r} contains missing values.")
+        if groups.nunique() < n_splits:
+            raise ValueError(
+                f"group_column {group_column!r} has only {groups.nunique()} unique groups "
+                f"for n_splits={n_splits}."
+            )
+        splitter = GroupKFold(n_splits=n_splits)
+        split_iter = splitter.split(train_df, train_df[target], groups=groups)
+    elif chosen_strategy == "stratified_kfold":
+        if task_type not in {"binary", "multiclass"}:
+            raise ValueError("stratified_kfold requires binary or multiclass task_type.")
         splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
         split_iter = splitter.split(train_df, train_df[target])
     else:
@@ -184,6 +224,8 @@ def create_validation_contract(
         id_columns=id_columns,
         metric=metric,
         direction=spec.direction,
+        cv_strategy=chosen_strategy,
+        group_column=group_column,
         n_splits=n_splits,
         train_file=train_file,
         test_file=resolved_test,
@@ -192,6 +234,7 @@ def create_validation_contract(
         folds_sha256=folds_sha,
         data_sha256=manifest.manifest_sha256,
         seed=seed,
+        leakage_notes=list(leakage_notes or []),
     )
     atomic_write_json(paths.validation_file, contract.model_dump(mode="json"))
     return contract
@@ -203,7 +246,7 @@ def load_validation_contract(paths: CompetitionPaths) -> ValidationContract:
 
 
 def verify_contract_integrity(paths: CompetitionPaths, contract: ValidationContract) -> None:
-    """Verify that the folds manifest and data manifest match the contract hashes."""
+    """Verify folds manifest hash AND re-hash actual files inside `data/` against the contract."""
     folds_path = paths.trusted / contract.folds_manifest
     if not folds_path.is_file():
         raise FileNotFoundError(f"Folds manifest missing: {folds_path}")
@@ -213,13 +256,26 @@ def verify_contract_integrity(paths: CompetitionPaths, contract: ValidationContr
             f"Folds manifest hash mismatch: "
             f"expected {contract.folds_sha256}, got {actual_folds_sha}."
         )
-    if paths.data_manifest_file.is_file():
-        manifest = DataManifest.model_validate(read_json(paths.data_manifest_file))
-        if manifest.manifest_sha256 != contract.data_sha256:
-            raise ValueError(
-                f"Data manifest hash mismatch: "
-                f"expected {contract.data_sha256}, got {manifest.manifest_sha256}."
+    # Recompute SHA-256 of actual files on disk (do not trust cached data_manifest.json alone!).
+    entries: list[DataFileEntry] = []
+    if paths.data.exists():
+        for file_path in sorted(p for p in paths.data.rglob("*") if p.is_file()):
+            rel_name = file_path.relative_to(paths.data).as_posix()
+            entries.append(
+                DataFileEntry(
+                    name=rel_name,
+                    size_bytes=file_path.stat().st_size,
+                    sha256=sha256_file(file_path),
+                )
             )
+    actual_data_sha = hashlib.sha256(
+        "\n".join(f"{e.name}:{e.size_bytes}:{e.sha256}" for e in entries).encode("utf-8")
+    ).hexdigest()
+    if actual_data_sha != contract.data_sha256:
+        raise ValueError(
+            f"Actual data directory hash mismatch: "
+            f"expected {contract.data_sha256}, got {actual_data_sha}."
+        )
 
 
 def _normalize_id_frame(df: pd.DataFrame, id_columns: list[str]) -> pd.DataFrame:

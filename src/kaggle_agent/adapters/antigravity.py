@@ -1,4 +1,4 @@
-"""Headless Antigravity CLI (`agy`) adapter with strict model pinning and schema validation."""
+"""Headless Antigravity CLI (`agy`) adapter with strict model pinning and pre-flight checks."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kaggle_agent.config import TestProfileConfig
+from kaggle_agent.budget import SessionBudgetTracker
+from kaggle_agent.config import AgentProfileConfig
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -47,6 +48,19 @@ class AntigravityAdapter:
             raise AntigravityError(f"Antigravity CLI {self.executable!r} was not found on PATH.")
         return resolved
 
+    def list_models(self, *, timeout_seconds: float = 30.0) -> set[str]:
+        """Parse available model slugs from `agy models`."""
+        proc = self.runner([self.executable, "models"], timeout=timeout_seconds)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "")[:300]
+            raise AntigravityError(f"`agy models` failed (exit {proc.returncode}): {detail}")
+        models: set[str] = set()
+        for line in (proc.stdout or "").splitlines():
+            cols = line.strip().split()
+            if len(cols) >= 2 and not cols[0].startswith("Fetching"):
+                models.add(cols[0])
+        return models
+
     def run_headless(
         self,
         prompt: str,
@@ -56,23 +70,38 @@ class AntigravityAdapter:
         json_schema: dict[str, Any] | None = None,
         timeout_seconds: float = 90.0,
         sandbox: bool = True,
-        test_profile: TestProfileConfig | None = None,
+        profile: AgentProfileConfig | None = None,
+        test_profile: AgentProfileConfig | None = None,
+        budget: SessionBudgetTracker | None = None,
+        role: str = "headless",
+        verify_model_available: bool = False,
     ) -> AntigravityResponse:
+        active_profile = profile or test_profile
         cleaned_model = model.strip()
         if not cleaned_model:
             raise AntigravityError("Explicit --model is required; implicit defaults are forbidden.")
 
-        if test_profile is not None:
-            if test_profile.allow_model_fallback:
-                raise AntigravityError("test profile forbids model fallback.")
-            allowed = {test_profile.agy_model, test_profile.agy_secondary_model}
+        if active_profile is not None:
+            if active_profile.allow_model_fallback:
+                raise AntigravityError("Active profile forbids model fallback.")
+            allowed = active_profile.allowed_agy_models
             if cleaned_model not in allowed:
                 raise AntigravityError(
-                    f"Model {cleaned_model!r} is disallowed under test profile; "
+                    f"Model {cleaned_model!r} is disallowed under active profile; "
                     f"allowed={sorted(allowed)}."
                 )
-            max_secs = test_profile.max_duration_minutes * 60.0
-            timeout_seconds = min(timeout_seconds, max_secs)
+            timeout_seconds = min(timeout_seconds, active_profile.max_duration_minutes * 60.0)
+
+        if verify_model_available:
+            available = self.list_models()
+            if cleaned_model not in available:
+                raise AntigravityError(
+                    f"Requested model {cleaned_model!r} is not listed by `agy models`."
+                )
+
+        if budget is not None:
+            budget.reserve_agent_invocations(1, role=role)
+            timeout_seconds = min(timeout_seconds, max(1.0, budget.remaining_total_seconds))
 
         argv = [
             self.executable,
@@ -81,7 +110,7 @@ class AntigravityAdapter:
             "--output-format",
             "json",
             "--print-timeout",
-            f"{int(timeout_seconds)}s",
+            f"{max(1, int(timeout_seconds))}s",
         ]
         if sandbox:
             argv.append("--sandbox")
@@ -116,7 +145,6 @@ class AntigravityAdapter:
 
         structured = envelope.get("structured_output")
         if json_schema is not None and not isinstance(structured, dict):
-            # Some CLI versions serialize JSON inside `response` only; try parsing cleanly.
             resp_text = str(envelope.get("response", "")).strip()
             try:
                 parsed = json.loads(resp_text)

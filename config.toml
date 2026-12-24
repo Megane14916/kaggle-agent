@@ -13,20 +13,42 @@ agy_secondary_model = "gemini-helium-low"
 codex_model = "gpt-5.4-mini"
 codex_reasoning_effort = "low"
 allow_model_fallback = false
+allow_gpu = false
+allow_unisolated_eval = true
 max_agent_invocations = 6
 max_duration_minutes = 10
+
+[profiles.prod]
+# Must be explicitly set to models confirmed available in `agy models`.
+# Never silently falls back to test models or unapproved tiers.
+agy_model = "gemini-4-hydrogen-medium"
+agy_secondary_model = "gemini-helium-medium"
+codex_model = "gpt-5.4-mini"
+codex_reasoning_effort = "medium"
+allow_model_fallback = false
+allow_gpu = true
+allow_unisolated_eval = false
+max_agent_invocations = 100
+max_duration_minutes = 360
 
 [hma]
 mode = "fixed_k"
 experiments_per_turn = 5
 segment_minutes = 60
+hmz_version = "0.4.5"
+flame_chase_ref = "37ba49f0257919e535c05675b1390878e7a1c6b9"
 
 [compute]
 provider = "colab"
 gpu = "L4"
+colab_executable = "colab"
+colab_auth = "adc"
 stop_on_exit = true
+allow_estimated_cu = true
 max_session_cu = 15
 max_competition_cu = 100
+# Isolation mode for local untrusted script execution: auto | bwrap | docker | restricted_env
+isolation_mode = "auto"
 
 [execution]
 default_duration_minutes = 60
@@ -37,6 +59,8 @@ max_experiment_minutes = 20
 max_public_notebooks = 10
 max_discussions = 20
 stagnation_experiments = 10
+# Optional path to MIT-licensed NVIDIA/nvidia-kaggle checkout
+# nvidia_kaggle_path = "/path/to/nvidia-kaggle"
 
 [evaluation]
 seed = 42

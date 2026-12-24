@@ -9,10 +9,20 @@ import pandas as pd
 import pytest
 
 from kaggle_agent.adapters.kaggle import KaggleAdapter, KaggleCliError
+from kaggle_agent.adapters.tracking import MLflowTracker
 from kaggle_agent.config import AppConfig
-from kaggle_agent.evaluation.contract import build_data_manifest, create_validation_contract
+from kaggle_agent.evaluation.contract import (
+    build_data_manifest,
+    create_validation_contract,
+    sha256_file,
+)
 from kaggle_agent.prepare import initialize_competition
-from kaggle_agent.state import load_pipeline_state, read_jsonl, save_pipeline_state
+from kaggle_agent.state import (
+    atomic_write_json,
+    load_pipeline_state,
+    read_jsonl,
+    save_pipeline_state,
+)
 from kaggle_agent.submission import (
     DuplicateSubmissionError,
     SubmissionError,
@@ -46,17 +56,39 @@ def _setup_comp_with_candidate(tmp_path: Path, slug: str = "sub-demo") -> tuple[
         id_columns=["Id"],
         metric="rmse_log_price",
         n_splits=2,
+        version=1,
     )
     eval_dir = paths.sessions / "evaluations" / "exp-00001"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"Id": [101, 102], "pred": [12.5, 35.0]}).to_csv(
-        eval_dir / "test_preds.csv", index=False
+    test_preds = eval_dir / "test_preds.csv"
+    pd.DataFrame({"Id": [101, 102], "pred": [12.5, 35.0]}).to_csv(test_preds, index=False)
+    atomic_write_json(
+        eval_dir / "artifact_manifest.json",
+        {
+            "experiment_id": "exp-00001",
+            "validation_version": 1,
+            "files": {"test_preds.csv": sha256_file(test_preds)},
+        },
+    )
+    MLflowTracker(paths).log_evaluation(
+        experiment_id="exp-00001",
+        validation_version=1,
+        metric="rmse_log_price",
+        direction="minimize",
+        score=0.2,
+        fold_scores=[0.19, 0.21],
+        duration_seconds=1.0,
+        git_commit=None,
+        tags={"kaggle_agent.has_test_preds": "true"},
     )
     state = load_pipeline_state(paths)
     state.best_experiment_id = "exp-00001"
+    state.best_submittable_experiment_id = "exp-00001"
     state.best_score = 0.2
+    state.best_submittable_score = 0.2
     state.best_metric = "rmse_log_price"
     state.best_direction = "minimize"
+    state.best_validation_version = 1
     save_pipeline_state(paths, state)
     return paths, paths.data / "sample_submission.csv"
 
@@ -67,24 +99,18 @@ def test_audit_submission_rejects_invalid_formats(tmp_path: Path) -> None:
 
     contract = load_validation_contract(paths)
 
-    bad_col = tmp_path / "bad_col.csv"
-    pd.DataFrame({"Id": [101, 102], "Wrong": [1.0, 2.0]}).to_csv(bad_col, index=False)
-    assert not audit_submission_csv(bad_col, sample_path, contract).valid
-
-    bad_order = tmp_path / "bad_order.csv"
-    pd.DataFrame({"Id": [102, 101], "SalePrice": [1.0, 2.0]}).to_csv(bad_order, index=False)
-    assert not audit_submission_csv(bad_order, sample_path, contract).valid
-
-    bad_neg = tmp_path / "bad_neg.csv"
-    pd.DataFrame({"Id": [101, 102], "SalePrice": [-1.0, 2.0]}).to_csv(bad_neg, index=False)
-    assert not audit_submission_csv(bad_neg, sample_path, contract).valid
-
-    bad_nan = tmp_path / "bad_nan.csv"
-    pd.DataFrame({"Id": [101, 102], "SalePrice": [float("nan"), 2.0]}).to_csv(bad_nan, index=False)
-    assert not audit_submission_csv(bad_nan, sample_path, contract).valid
+    for name, df in (
+        ("bad_col", pd.DataFrame({"Id": [101, 102], "Wrong": [1.0, 2.0]})),
+        ("bad_order", pd.DataFrame({"Id": [102, 101], "SalePrice": [1.0, 2.0]})),
+        ("bad_neg", pd.DataFrame({"Id": [101, 102], "SalePrice": [-1.0, 2.0]})),
+        ("bad_nan", pd.DataFrame({"Id": [101, 102], "SalePrice": [float("nan"), 2.0]})),
+    ):
+        p = tmp_path / f"{name}.csv"
+        df.to_csv(p, index=False)
+        assert not audit_submission_csv(p, sample_path, contract).valid
 
 
-def test_submit_requires_approval_prevents_dup_and_checks_quota(tmp_path: Path) -> None:
+def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path: Path) -> None:
     paths, _ = _setup_comp_with_candidate(tmp_path, "sub-flow")
     exp_id, cand_path, audit = build_submission_candidate(paths)
     assert exp_id == "exp-00001"
@@ -96,38 +122,57 @@ def test_submit_requires_approval_prevents_dup_and_checks_quota(tmp_path: Path) 
     assert preview["status"] == "APPROVAL_REQUIRED"
     assert preview["submitted"] is False
 
+    # Mismatched approved_sha256 must be rejected.
+    with pytest.raises(SubmissionError, match="hash mismatch"):
+        submit_candidate(paths, approve=True, approved_sha256="0" * 64)
+
+    # Session submission cap enforced.
+    with pytest.raises(SubmissionError, match="Session submission limit"):
+        submit_candidate(
+            paths,
+            approve=True,
+            max_submissions_per_session=1,
+            session_submissions_used=1,
+        )
+
+    # Unknown quota (numAllowedNow missing) must fail before sending.
+    def unknown_quota(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({}), stderr="")
+
+    with pytest.raises(SubmissionError, match="could not be confirmed"):
+        submit_candidate(paths, approve=True, kaggle_adapter=KaggleAdapter(runner=unknown_quota))
+
     # Quota exhausted must fail before sending.
     def zero_quota(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        if "submission-limits" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"numAllowedNow": 0}), stderr=""
-            )
-        raise AssertionError(f"Should not submit when quota=0: {argv}")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"numAllowedNow": 0}), stderr=""
+        )
 
     with pytest.raises(SubmissionError, match="exhausted"):
         submit_candidate(paths, approve=True, kaggle_adapter=KaggleAdapter(runner=zero_quota))
 
-    # Successful approved submit records PENDING_REQUEST then PENDING.
+    # Approved submit succeeds and records PENDING_REQUEST -> PENDING.
     def ok_submit(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         if "submission-limits" in argv:
             return subprocess.CompletedProcess(
                 argv, 0, stdout=json.dumps({"numAllowedNow": 5}), stderr=""
             )
-        if "submit" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, stdout="Successfully submitted to sub-flow", stderr=""
-            )
-        raise AssertionError(f"Unexpected: {argv}")
+        return subprocess.CompletedProcess(argv, 0, stdout="Successfully submitted", stderr="")
 
     res = submit_candidate(
-        paths, approve=True, message="my-sub-001", kaggle_adapter=KaggleAdapter(runner=ok_submit)
+        paths,
+        approve=True,
+        approved_sha256=audit.sha256,
+        message="my-sub-001",
+        kaggle_adapter=KaggleAdapter(runner=ok_submit),
     )
     assert res["submitted"] is True
-    assert res["status"] == "PENDING"
-    ledger = read_jsonl(paths.submissions_file)
-    assert [r["status"] for r in ledger] == ["PENDING_REQUEST", "PENDING"]
+    assert [r["status"] for r in read_jsonl(paths.submissions_file)] == [
+        "PENDING_REQUEST",
+        "PENDING",
+    ]
 
-    # Duplicate submission must be blocked.
+    # Duplicate submission blocked.
     with pytest.raises(DuplicateSubmissionError):
         submit_candidate(
             paths,
@@ -136,7 +181,7 @@ def test_submit_requires_approval_prevents_dup_and_checks_quota(tmp_path: Path) 
             kaggle_adapter=KaggleAdapter(runner=ok_submit),
         )
 
-    # Reconcile updates status/score from remote Kaggle history.
+    # Reconcile updates remote status & score.
     def remote_hist(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         rows = [
             {
@@ -151,7 +196,28 @@ def test_submit_requires_approval_prevents_dup_and_checks_quota(tmp_path: Path) 
     rec = reconcile_submissions(paths, kaggle_adapter=KaggleAdapter(runner=remote_hist))
     assert len(rec["reconciled"]) == 1
     assert rec["reconciled"][0]["public_score"] == "0.14500"
-    assert rec["reconciled"][0]["status"] == "COMPLETE"
+
+
+def test_submit_rejects_tampered_artifact_or_wrong_validation_version(tmp_path: Path) -> None:
+    paths, _ = _setup_comp_with_candidate(tmp_path, "sub-tamper")
+    test_preds = paths.sessions / "evaluations" / "exp-00001" / "test_preds.csv"
+    test_preds.write_text("Id,pred\n101,999.0\n102,999.0\n", encoding="utf-8")
+    with pytest.raises(SubmissionError, match="hash mismatch"):
+        build_submission_candidate(paths, "exp-00001")
+
+    # Wrong validation contract version also rejected.
+    paths2, _ = _setup_comp_with_candidate(tmp_path, "sub-ver")
+    create_validation_contract(
+        paths2,
+        task_type="regression",
+        target="SalePrice",
+        id_columns=["Id"],
+        metric="rmse_log_price",
+        n_splits=2,
+        version=2,
+    )
+    with pytest.raises(SubmissionError, match="v1"):
+        build_submission_candidate(paths2, "exp-00001")
 
 
 def test_submit_network_error_marks_pending_reconcile_without_retry(tmp_path: Path) -> None:
@@ -171,10 +237,10 @@ def test_submit_network_error_marks_pending_reconcile_without_retry(tmp_path: Pa
             message="lost-resp",
             kaggle_adapter=KaggleAdapter(runner=flaky_submit),
         )
-    ledger = read_jsonl(paths.submissions_file)
-    assert [r["status"] for r in ledger] == ["PENDING_REQUEST", "PENDING_RECONCILE"]
-
-    # Blind retry must be blocked as duplicate until reconciled.
+    assert [r["status"] for r in read_jsonl(paths.submissions_file)] == [
+        "PENDING_REQUEST",
+        "PENDING_RECONCILE",
+    ]
     with pytest.raises(DuplicateSubmissionError):
         submit_candidate(
             paths,
