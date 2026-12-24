@@ -32,7 +32,7 @@ from kaggle_agent.evaluation.contract import (
     verify_contract_integrity,
 )
 from kaggle_agent.evaluation.gate import submit_to_gate_route
-from kaggle_agent.evaluation.metrics import get_metric, is_better_score
+from kaggle_agent.evaluation.metrics import get_metric, is_better_score, score_predictions
 from kaggle_agent.isolation import (
     IsolationError,
     IsolationMode,
@@ -492,6 +492,22 @@ class LocalEvaluator:
                         },
                     )
 
+            # Preload optional auxiliary relational tables (e.g. train/VS.csv, test/VS.csv).
+            aux_train_dir = self.paths.data / "train"
+            aux_test_dir = self.paths.data / "test"
+            aux_train_tables: dict[str, pd.DataFrame] = {}
+            if aux_train_dir.is_dir():
+                for csv_p in sorted(aux_train_dir.glob("*.csv")):
+                    aux_train_tables[csv_p.name] = pd.read_csv(csv_p)
+            aux_test_tables: dict[str, Path] = {}
+            if aux_test_dir.is_dir():
+                for csv_p in sorted(aux_test_dir.glob("*.csv")):
+                    aux_test_tables[csv_p.name] = csv_p
+
+            drop_cols = [contract.target]
+            if contract.event_column:
+                drop_cols.append(contract.event_column)
+
             fold_col = folds_df["fold"].to_numpy()
             oof_preds = np.full(len(train_df), np.nan, dtype=np.float64)
             fold_scores: list[float] = []
@@ -527,8 +543,39 @@ class LocalEvaluator:
                     fold_valid_path = fold_dir / "valid_features.csv"
 
                     train_df.loc[train_mask].to_csv(fold_train_path, index=False)
-                    valid_features = train_df.loc[valid_mask].drop(columns=[contract.target])
+                    valid_features = train_df.loc[valid_mask].drop(columns=drop_cols)
                     valid_features.to_csv(fold_valid_path, index=False)
+
+                    # Build leak-free per-fold auxiliary tables filtered strictly by ID!
+                    aux_bundle_path: Path | None = None
+                    if aux_train_tables or aux_test_tables:
+                        id_col0 = contract.id_columns[0]
+                        train_ids = set(train_df.loc[train_mask, id_col0].astype(str))
+                        valid_ids = set(train_df.loc[valid_mask, id_col0].astype(str))
+                        fold_aux_train = fold_dir / "train"
+                        fold_aux_valid = fold_dir / "valid"
+                        fold_aux_test = fold_dir / "test"
+                        fold_aux_train.mkdir()
+                        fold_aux_valid.mkdir()
+                        fold_aux_test.mkdir()
+                        for tname, tdf in aux_train_tables.items():
+                            if id_col0 in tdf.columns:
+                                key_s = tdf[id_col0].astype(str)
+                                tdf.loc[key_s.isin(train_ids)].to_csv(
+                                    fold_aux_train / tname, index=False
+                                )
+                                tdf.loc[key_s.isin(valid_ids)].to_csv(
+                                    fold_aux_valid / tname, index=False
+                                )
+                        for tname, tpath in aux_test_tables.items():
+                            shutil.copyfile(tpath, fold_aux_test / tname)
+                        if self.colab_adapter is not None:
+                            aux_bundle_path = fold_dir / "aux_bundle.tar.gz"
+                            with tarfile.open(aux_bundle_path, "w:gz") as tf:
+                                for sub_dir_name in ("train", "valid", "test"):
+                                    sd = fold_dir / sub_dir_name
+                                    for csv_f in sorted(sd.glob("*.csv")):
+                                        tf.add(csv_f, arcname=f"{sub_dir_name}/{csv_f.name}")
 
                     spec_template: dict[str, Any] = {
                         "experiment_id": exp_id,
@@ -536,6 +583,7 @@ class LocalEvaluator:
                         "n_splits": contract.n_splits,
                         "task_type": contract.task_type,
                         "target": contract.target,
+                        "event_column": contract.event_column,
                         "id_columns": contract.id_columns,
                         "metric": contract.metric,
                         "direction": contract.direction,
@@ -563,6 +611,7 @@ class LocalEvaluator:
                             local_fold_train_csv=fold_train_path,
                             local_fold_valid_features_csv=fold_valid_path,
                             local_env_out=env_path if fold_idx == 0 else None,
+                            aux_bundle_path=aux_bundle_path,
                         )
                     else:
                         assert isolation_plan is not None
@@ -587,6 +636,9 @@ class LocalEvaluator:
                                 "valid_features_path": "/work/valid_features.csv",
                                 "prediction_output_path": "/work/valid_preds.csv",
                                 "model_artifact_dir": "/work/model",
+                                "train_aux_dir": "/work/train" if aux_train_tables else None,
+                                "valid_aux_dir": "/work/valid" if aux_train_tables else None,
+                                "test_aux_dir": "/work/test" if aux_test_tables else None,
                             }
                             if test_df is not None:
                                 test_df.to_csv(fold_test_path, index=False)
@@ -602,6 +654,15 @@ class LocalEvaluator:
                                 "valid_features_path": str(fold_valid_path),
                                 "prediction_output_path": str(pred_out_path),
                                 "model_artifact_dir": str(model_dir),
+                                "train_aux_dir": (
+                                    str(fold_dir / "train") if aux_train_tables else None
+                                ),
+                                "valid_aux_dir": (
+                                    str(fold_dir / "valid") if aux_train_tables else None
+                                ),
+                                "test_aux_dir": (
+                                    str(fold_dir / "test") if aux_test_tables else None
+                                ),
                             }
                             if test_df is not None:
                                 test_df.to_csv(fold_test_path, index=False)
@@ -655,7 +716,14 @@ class LocalEvaluator:
                         label=f"fold {fold_idx} valid predictions",
                     )
                     y_valid = train_df.loc[valid_mask, contract.target].to_numpy(dtype=np.float64)
-                    fold_score = metric_spec.fn(y_valid, valid_values)
+                    e_valid = (
+                        train_df.loc[valid_mask, contract.event_column].to_numpy(dtype=np.float64)
+                        if contract.event_column
+                        else None
+                    )
+                    fold_score = score_predictions(
+                        metric_spec, y_valid, valid_values, event_observed=e_valid
+                    )
                     fold_scores.append(fold_score)
                     oof_preds[valid_mask] = valid_values
 
@@ -679,7 +747,14 @@ class LocalEvaluator:
                 label="assembled OOF predictions",
             )
             y_all = train_df[contract.target].to_numpy(dtype=np.float64)
-            overall_score = metric_spec.fn(y_all, oof_values)
+            e_all = (
+                train_df[contract.event_column].to_numpy(dtype=np.float64)
+                if contract.event_column
+                else None
+            )
+            overall_score = score_predictions(
+                metric_spec, y_all, oof_values, event_observed=e_all
+            )
             fold_std = float(np.std(fold_scores)) if len(fold_scores) > 1 else 0.0
 
             oof_path = exp_dir / "oof.csv"

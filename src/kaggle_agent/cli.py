@@ -156,6 +156,9 @@ def cmd_contract(
     target: Annotated[str, typer.Option("--target", help="Target column name.")],
     id_column: Annotated[list[str], typer.Option("--id-column", help="ID column (repeatable).")],
     metric: Annotated[str, typer.Option("--metric", help="Trusted metric name.")],
+    event_column: Annotated[
+        str | None, typer.Option("--event-column", help="Event indicator column for survival.")
+    ] = None,
     cv_strategy: Annotated[
         CvStrategy | None,
         typer.Option("--cv-strategy", help="kfold|stratified_kfold|group_kfold"),
@@ -183,6 +186,7 @@ def cmd_contract(
             paths,
             task_type=task_type,
             target=target,
+            event_column=event_column,
             id_columns=list(id_column),
             metric=metric,
             cv_strategy=cv_strategy,

@@ -77,6 +77,7 @@ class ValidationContract(BaseModel):
     version: int = Field(default=1, ge=1)
     task_type: TaskType
     target: str = Field(min_length=1)
+    event_column: str | None = None
     id_columns: list[str] = Field(min_length=1)
     metric: str
     direction: Direction
@@ -109,6 +110,12 @@ class ValidationContract(BaseModel):
             raise ValueError("group_kfold requires a non-empty group_column.")
         if self.group_column and self.group_column == self.target:
             raise ValueError("group_column must not equal target column.")
+        if self.task_type == "survival" and not self.event_column:
+            raise ValueError("survival task_type requires a non-empty event_column.")
+        if self.event_column and (
+            self.event_column == self.target or self.event_column in self.id_columns
+        ):
+            raise ValueError("event_column must be distinct from target and id_columns.")
         return self
 
 
@@ -117,6 +124,7 @@ def create_validation_contract(
     *,
     task_type: TaskType,
     target: str,
+    event_column: str | None = None,
     id_columns: list[str],
     metric: str,
     n_splits: int = 5,
@@ -150,6 +158,8 @@ def create_validation_contract(
 
     train_df = pd.read_csv(train_path)
     required_cols = [*id_columns, target]
+    if event_column:
+        required_cols.append(event_column)
     if group_column:
         required_cols.append(group_column)
     missing_cols = [c for c in required_cols if c not in train_df.columns]
@@ -169,13 +179,24 @@ def create_validation_contract(
                 f"Binary target {target!r} must contain both classes 0 and 1, "
                 f"got {sorted(unique_targets)}."
             )
+    if task_type == "survival":
+        if not event_column:
+            raise ValueError("survival task_type requires event_column.")
+        if train_df[event_column].isna().any():
+            raise ValueError(f"Event column {event_column!r} contains missing values.")
+        unique_events = set(train_df[event_column].unique().tolist())
+        if not unique_events.issubset({0, 1}) or len(unique_events) < 2:
+            raise ValueError(
+                f"Survival event column {event_column!r} must contain both 0 and 1, "
+                f"got {sorted(unique_events)}."
+            )
 
     chosen_strategy: CvStrategy
     if cv_strategy is not None:
         chosen_strategy = cv_strategy
     elif group_column is not None:
         chosen_strategy = "group_kfold"
-    elif task_type in {"binary", "multiclass"}:
+    elif task_type in {"binary", "multiclass", "survival"}:
         chosen_strategy = "stratified_kfold"
     else:
         chosen_strategy = "kfold"
@@ -195,10 +216,12 @@ def create_validation_contract(
         splitter = GroupKFold(n_splits=n_splits)
         split_iter = splitter.split(train_df, train_df[target], groups=groups)
     elif chosen_strategy == "stratified_kfold":
-        if task_type not in {"binary", "multiclass"}:
-            raise ValueError("stratified_kfold requires binary or multiclass task_type.")
+        if task_type not in {"binary", "multiclass", "survival"}:
+            raise ValueError("stratified_kfold requires binary, multiclass, or survival.")
+        strat_col = event_column if task_type == "survival" else target
+        assert strat_col is not None
         splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        split_iter = splitter.split(train_df, train_df[target])
+        split_iter = splitter.split(train_df, train_df[strat_col])
     else:
         splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
         split_iter = splitter.split(train_df)
@@ -228,6 +251,7 @@ def create_validation_contract(
         same_spec = (
             existing.task_type == task_type
             and existing.target == target
+            and existing.event_column == event_column
             and existing.id_columns == id_columns
             and existing.metric == metric
             and existing.direction == spec.direction
@@ -260,6 +284,7 @@ def create_validation_contract(
         version=target_version,
         task_type=task_type,
         target=target,
+        event_column=event_column,
         id_columns=id_columns,
         metric=metric,
         direction=spec.direction,

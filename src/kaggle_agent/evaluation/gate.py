@@ -35,7 +35,7 @@ from kaggle_agent.evaluation.contract import (
     load_validation_contract,
     validate_prediction_df,
 )
-from kaggle_agent.evaluation.metrics import get_metric
+from kaggle_agent.evaluation.metrics import get_metric, score_predictions
 from kaggle_agent.state import (
     CompetitionPaths,
     append_jsonl,
@@ -201,6 +201,11 @@ class KaggleGateState:
         self.train_df = pd.read_csv(self.comp_paths.data / self.contract.train_file)
         self.expected_ids = self.train_df[self.contract.id_columns]
         self.y_true = self.train_df[self.contract.target].to_numpy(dtype=float)
+        self.event_true = (
+            self.train_df[self.contract.event_column].to_numpy(dtype=float)
+            if self.contract.event_column
+            else None
+        )
         self.metric_spec = get_metric(self.contract.metric)
         self.ledger_file = Path(config["ledger_file"])
         self.scores_file = Path(config["scores_file"])
@@ -235,7 +240,9 @@ class KaggleGateState:
             self.contract,
             label="gate candidate OOF",
         )
-        score = float(self.metric_spec.fn(self.y_true, values))
+        score = score_predictions(
+            self.metric_spec, self.y_true, values, event_observed=self.event_true
+        )
         return {"valid": True, "raw_score": score}
 
     def _record(self, result: dict[str, Any], artifact_hash: str) -> dict[str, Any]:

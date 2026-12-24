@@ -333,6 +333,7 @@ class ColabAdapter:
         local_fold_train_csv: Path | None = None,
         local_fold_valid_features_csv: Path | None = None,
         local_env_out: Path | None = None,
+        aux_bundle_path: Path | None = None,
     ) -> None:
         """Run one fold on Colab without exposing validation targets or prior fold files.
 
@@ -344,6 +345,7 @@ class ColabAdapter:
         remote_fold_dir = f"/content/kaggle_agent/{slug}/runs/{exp_id}/fold_{fold_idx}"
         remote_script = f"{remote_fold_dir}/train_script.py"
         remote_bundle = f"{remote_fold_dir}/source_bundle.tar.gz"
+        remote_aux = f"{remote_fold_dir}/aux_bundle.tar.gz"
         remote_train_local = f"{remote_fold_dir}/train.csv"
         remote_valid_local = f"{remote_fold_dir}/valid_features.csv"
         remote_valid_pred = f"{remote_fold_dir}/valid_preds.csv"
@@ -400,6 +402,8 @@ class ColabAdapter:
             self.upload(
                 session_name, source_bundle_path, remote_bundle, timeout_seconds=_rem(300.0)
             )
+        if aux_bundle_path is not None and aux_bundle_path.is_file():
+            self.upload(session_name, aux_bundle_path, remote_aux, timeout_seconds=_rem(300.0))
         if per_fold_isolated:
             assert local_fold_train_csv is not None and local_fold_valid_features_csv is not None
             self.upload(
@@ -481,6 +485,13 @@ class ColabAdapter:
                 "spec['valid_features_path'] = str(valid_path)\n"
                 "spec['prediction_output_path'] = cfg['remote_valid_pred']\n"
                 "spec['model_artifact_dir'] = str(d / 'model')\n"
+                "aux_path = d / 'aux_bundle.tar.gz'\n"
+                "if aux_path.is_file():\n"
+                "    with tarfile.open(aux_path, 'r:gz') as tf:\n"
+                "        tf.extractall(d, filter='data')\n"
+                "    spec['train_aux_dir'] = str(d / 'train') if (d / 'train').is_dir() else None\n"
+                "    spec['valid_aux_dir'] = str(d / 'valid') if (d / 'valid').is_dir() else None\n"
+                "    spec['test_aux_dir'] = str(d / 'test') if (d / 'test').is_dir() else None\n"
                 "if cfg['remote_test_csv']:\n"
                 "    spec['test_path'] = cfg['remote_test_csv']\n"
                 "    spec['test_prediction_output_path'] = cfg['remote_test_pred']\n"
