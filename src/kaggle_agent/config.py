@@ -200,8 +200,11 @@ def _resolve_optional_path(path: Path | None, base_dir: Path) -> Path | None:
 def load_config(path: Path | None = None) -> AppConfig:
     """Load configuration from a TOML file, resolving relative paths against the file's dir."""
     if path is None:
+        local_override = Path("config.local.toml")
         default_path = Path("config.toml")
-        if default_path.is_file():
+        if local_override.is_file():
+            path = local_override
+        elif default_path.is_file():
             path = default_path
         else:
             return AppConfig()

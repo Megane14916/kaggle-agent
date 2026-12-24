@@ -21,3 +21,6 @@ mlartifacts/
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# Local machine/account-specific configuration (never push personal paths or model overrides)
+config.local.toml
