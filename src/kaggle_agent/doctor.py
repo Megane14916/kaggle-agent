@@ -97,14 +97,14 @@ def run_doctor(
         checks["isolation"] = {"ok": False, "detail": str(exc)}
 
     nv_adapter = NvidiaKaggleAdapter(skill_repo_path=cfg.research.nvidia_kaggle_path)
-    checks["nvidia_kaggle"] = {
-        "ok": nv_adapter.is_available(),
-        "detail": (
-            str(nv_adapter.scripts_dir)
-            if nv_adapter.is_available()
-            else "not configured (using Kaggle CLI topics fallback)"
-        ),
-    }
+    nv_ready = nv_adapter.is_available() and nv_adapter.has_token()
+    if nv_adapter.is_available() and not nv_adapter.has_token():
+        nv_detail = f"{nv_adapter.scripts_dir} (missing KAGGLE_API_TOKEN)"
+    elif nv_adapter.is_available():
+        nv_detail = str(nv_adapter.scripts_dir)
+    else:
+        nv_detail = "not configured (using Kaggle CLI topics fallback)"
+    checks["nvidia_kaggle"] = {"ok": nv_ready, "detail": nv_detail}
 
     if check_colab_usage:
         adapter = ColabAdapter(executable=cfg.compute.colab_executable, auth=cfg.compute.colab_auth)

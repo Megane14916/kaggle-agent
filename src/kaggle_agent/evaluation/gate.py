@@ -117,6 +117,8 @@ def prepare_gate_paths(
     max_experiment_minutes: int = 20,
     isolation_mode: str = "auto",
     allow_unisolated_eval: bool = True,
+    docker_image: str = "python:3.12-slim",
+    enforce_invocation_budget: bool = False,
 ) -> GatePaths:
     """Create isolated gate control directory strictly outside the AI workspace."""
     resolved_gate = gate_dir.resolve()
@@ -162,6 +164,8 @@ def prepare_gate_paths(
             "timeout_seconds": float(max_experiment_minutes * 60),
             "isolation_mode": isolation_mode,
             "allow_unisolated_eval": allow_unisolated_eval,
+            "docker_image": docker_image,
+            "enforce_invocation_budget": enforce_invocation_budget,
         },
     )
     return gp
@@ -297,8 +301,11 @@ class KaggleGateState:
         """Run isolated evaluation (Local or reused Colab VM), log MLflow, admit OOF, return CV."""
         from kaggle_agent.adapters.colab import ColabAdapter
         from kaggle_agent.evaluation.contract import sha256_file
-        from kaggle_agent.evaluation.runner import LocalEvaluator
-        from kaggle_agent.state import record_event
+        from kaggle_agent.evaluation.runner import DuplicateExperimentError, LocalEvaluator
+        from kaggle_agent.state import is_stop_requested, record_event
+
+        if is_stop_requested(self.comp_paths):
+            raise OverflowError("pipeline stop requested")
 
         status = self.turn_status()  # type: ignore[attr-defined]
         if status.get("closed") or status.get("exhausted"):
@@ -321,6 +328,7 @@ class KaggleGateState:
             colab_session=colab_session if colab_adapter is not None else None,
             isolation_mode=self.config.get("isolation_mode", "auto"),
             allow_unisolated_eval=bool(self.config.get("allow_unisolated_eval", True)),
+            docker_image=self.config.get("docker_image", "python:3.12-slim"),
         )
         try:
             eval_result = evaluator.run_experiment(
@@ -328,6 +336,26 @@ class KaggleGateState:
                 hypothesis=hypothesis or f"gate-submitted:{script_name}",
                 change_summary=change_summary,
             )
+        except DuplicateExperimentError as exc:
+            self._record_feedback(
+                {
+                    "status": "duplicate",
+                    "script_name": script_name,
+                    "existing_experiment_id": exc.existing_run.experiment_id,
+                    "existing_cv_score": exc.existing_run.score,
+                    "fingerprint": exc.fingerprint,
+                    "error": str(exc),
+                }
+            )
+            record_event(
+                self.comp_paths,
+                "gate.rejected",
+                details={
+                    "reason": "duplicate_fingerprint",
+                    "existing_experiment_id": exc.existing_run.experiment_id,
+                },
+            )
+            raise ValueError(str(exc)) from exc
         except Exception as exc:
             self._record_feedback(
                 {
@@ -344,6 +372,12 @@ class KaggleGateState:
             with self.lock:
                 pub = self.submit(oof_path, oof_hash)
         except Exception as exc:
+            record_event(
+                self.comp_paths,
+                "gate.rejected",
+                experiment_id=eval_result.experiment_id,
+                details={"reason": str(exc)[:300]},
+            )
             self._record_feedback(
                 {
                     "experiment_id": eval_result.experiment_id,
@@ -391,11 +425,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+from kaggle_agent.budget import try_consume_persisted_invocation
 from kaggle_agent.evaluation.gate import KaggleGateState as State
+from kaggle_agent.state import is_stop_requested
 
 _CONFIG = json.loads(Path({str(eval_config_file.resolve())!r}).read_text(encoding="utf-8"))
 _CANDIDATES_DIR = Path(_CONFIG["candidates_dir"])
 _STATE = None
+_ENFORCE_BUDGET = bool(_CONFIG.get("enforce_invocation_budget", False))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -465,6 +502,93 @@ class Handler(BaseHTTPRequestHandler):
     return dest_file
 
 
+def create_gate_launcher_file(dest_file: Path) -> Path:
+    """Write a minimal launcher wrapping `_fixed_interrupt.evaluator.guarded_types`.
+
+    Intercepts `State.open_turn` to enforce stop requests and persisted AI invocation budgets
+    before any agent turn can be opened, without forking `flame-chase`.
+    """
+    content = '''"""Launcher wrapping flame-chase evaluator with stop & budget enforcement."""
+import argparse
+import importlib.util
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from _fixed_interrupt.evaluator import guarded_types
+from kaggle_agent.budget import (
+    load_budget_state,
+    save_budget_state,
+    try_consume_persisted_invocation,
+)
+from kaggle_agent.state import is_stop_requested
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--control", type=Path, required=True)
+    parser.add_argument("--key-file", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=80)
+    parser.add_argument("--host", default="127.0.0.1")
+    args = parser.parse_args()
+
+    spec = importlib.util.spec_from_file_location("submit3_native_evaluator", args.base)
+    if spec is None or spec.loader is None:
+        raise ValueError("native evaluator module unavailable")
+    base = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(base)
+    key = args.key_file.read_text(encoding="utf-8").strip()
+    if len(key) < 32:
+        raise ValueError("control key too short")
+
+    state_type, handler = guarded_types(base, args.control, key)
+    orig_open_turn = state_type.open_turn
+
+    def guarded_open_turn(self, turn_id, limit, deadline):
+        with self.lock:
+            # Idempotent retry of an already-opened turn must not double-charge.
+            if any(t["id"] == turn_id for t in self.turns):
+                return orig_open_turn(self, turn_id, limit, deadline)
+            if is_stop_requested(self.comp_paths):
+                raise ValueError("pipeline_stop_requested")
+            charged = False
+            if getattr(base, "_ENFORCE_BUDGET", False):
+                role = "hma_review_turn" if limit == 0 else "hma_turn"
+                ok, info = try_consume_persisted_invocation(
+                    self.comp_paths, role=role, count=1
+                )
+                if not ok:
+                    raise ValueError(
+                        f"agent_invocation_budget_exceeded: "
+                        f"used={info['used']}, limit={info['limit']}"
+                    )
+                charged = True
+            try:
+                return orig_open_turn(self, turn_id, limit, deadline)
+            except Exception:
+                if charged:
+                    persisted = load_budget_state(self.comp_paths)
+                    persisted.active_session_invocations = max(
+                        0, persisted.active_session_invocations - 1
+                    )
+                    persisted.competition_agent_invocations = max(
+                        0, persisted.competition_agent_invocations - 1
+                    )
+                    save_budget_state(self.comp_paths, persisted)
+                raise
+
+    state_type.open_turn = guarded_open_turn
+    base._STATE = state_type(base._CONFIG)
+    ThreadingHTTPServer((args.host, args.port), handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+'''
+    dest_file.write_text(content, encoding="utf-8")
+    return dest_file
+
+
 class GateServer:
     """Context manager running `flame-chase`'s `_fixed_interrupt.evaluator` on localhost."""
 
@@ -485,6 +609,7 @@ class GateServer:
         self._proc: subprocess.Popen[str] | None = None
         self._log_handle: Any = None
         self._base_module_path = gate_paths.root / "gate_base.py"
+        self._launcher_path = gate_paths.root / "gate_launcher.py"
 
     @property
     def url(self) -> str:
@@ -496,6 +621,7 @@ class GateServer:
                 f"flame-chase _fixed_interrupt/evaluator.py not found under {self.flame_chase_path}"
             )
         create_base_module_file(self.gate_paths.eval_config_file, self._base_module_path)
+        create_gate_launcher_file(self._launcher_path)
         env = os.environ.copy()
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = (
@@ -507,8 +633,7 @@ class GateServer:
         self._proc = subprocess.Popen(
             [
                 self.python_executable,
-                "-m",
-                "_fixed_interrupt.evaluator",
+                str(self._launcher_path),
                 "--base",
                 str(self._base_module_path),
                 "--control",

@@ -285,32 +285,48 @@ class ColabAdapter:
         exp_id: str,
         fold_idx: int,
         script_path: Path,
-        remote_train_csv: str,
-        remote_folds_parquet: str,
+        remote_train_csv: str | None = None,
+        remote_folds_parquet: str | None = None,
         remote_test_csv: str | None,
         spec_template: dict[str, Any],
         local_valid_pred_out: Path,
         local_test_pred_out: Path | None,
         timeout_seconds: float,
         source_bundle_path: Path | None = None,
+        local_fold_train_csv: Path | None = None,
+        local_fold_valid_features_csv: Path | None = None,
+        local_env_out: Path | None = None,
     ) -> None:
-        """Prepare an isolated fold directory on Colab, run the script with timeout, fetch preds."""
+        """Run one fold on Colab without exposing validation targets or prior fold files.
+
+        Preferred mode uploads per-fold `train.csv` (train rows only) and
+        `valid_features.csv` (target column dropped locally) so validation labels NEVER leave
+        the trusted host, records Colab's actual environment, and removes the fold directory
+        after collecting predictions.
+        """
         remote_fold_dir = f"/content/kaggle_agent/{slug}/runs/{exp_id}/fold_{fold_idx}"
         remote_script = f"{remote_fold_dir}/train_script.py"
         remote_bundle = f"{remote_fold_dir}/source_bundle.tar.gz"
+        remote_train_local = f"{remote_fold_dir}/train.csv"
+        remote_valid_local = f"{remote_fold_dir}/valid_features.csv"
         remote_valid_pred = f"{remote_fold_dir}/valid_preds.csv"
         remote_test_pred = f"{remote_fold_dir}/test_preds.csv"
+        remote_env_json = f"{remote_fold_dir}/remote_env.json"
 
-        # Build remote bootstrap script that splits strictly using trusted folds.parquet
-        # and drops the target column from valid_features.csv before running the script.
+        per_fold_isolated = (
+            local_fold_train_csv is not None and local_fold_valid_features_csv is not None
+        )
         wrapper_payload = {
             "remote_fold_dir": remote_fold_dir,
             "remote_script": remote_script,
-            "remote_train_csv": remote_train_csv,
-            "remote_folds_parquet": remote_folds_parquet,
+            "remote_train_csv": remote_train_local if per_fold_isolated else remote_train_csv,
+            "remote_valid_features_csv": remote_valid_local if per_fold_isolated else None,
+            "remote_folds_parquet": None if per_fold_isolated else remote_folds_parquet,
             "remote_test_csv": remote_test_csv,
             "remote_valid_pred": remote_valid_pred,
             "remote_test_pred": remote_test_pred if remote_test_csv else None,
+            "remote_env_json": remote_env_json,
+            "per_fold_isolated": per_fold_isolated,
             "fold_idx": fold_idx,
             "timeout_seconds": timeout_seconds,
             "spec_template": spec_template,
@@ -320,32 +336,68 @@ class ColabAdapter:
             mode="w", suffix=".py", delete=False, encoding="utf-8"
         ) as tf:
             tf.write(
-                f"import json, pathlib, subprocess, sys\n"
-                f"import pandas as pd\n"
+                "import json, pathlib\n"
                 f"cfg = json.loads({json.dumps(wrapper_payload)!r})\n"
-                f"d = pathlib.Path(cfg['remote_fold_dir'])\n"
-                f"d.mkdir(parents=True, exist_ok=True)\n"
-                f"print('FOLD_DIR_READY')\n"
+                "d = pathlib.Path(cfg['remote_fold_dir'])\n"
+                "d.mkdir(parents=True, exist_ok=True)\n"
+                "print('FOLD_DIR_READY')\n"
             )
             prep_script = Path(tf.name)
         try:
-            self.exec_python_file(session_name, prep_script, timeout_seconds=60.0)
+            self.exec_python_file(
+                session_name, prep_script, timeout_seconds=min(60.0, timeout_seconds)
+            )
         finally:
             prep_script.unlink(missing_ok=True)
 
         self.upload(session_name, script_path, remote_script)
         if source_bundle_path is not None and source_bundle_path.is_file():
             self.upload(session_name, source_bundle_path, remote_bundle)
+        if per_fold_isolated:
+            assert local_fold_train_csv is not None and local_fold_valid_features_csv is not None
+            self.upload(session_name, local_fold_train_csv, remote_train_local)
+            self.upload(session_name, local_fold_valid_features_csv, remote_valid_local)
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
         ) as tf:
             tf.write(
-                "import json, os, pathlib, subprocess, sys, tarfile\n"
+                "import importlib.metadata, json, os, pathlib, platform, shutil\n"
+                "import subprocess, sys, tarfile\n"
                 "import pandas as pd\n"
                 f"cfg = json.loads({json.dumps(wrapper_payload)!r})\n"
                 "d = pathlib.Path(cfg['remote_fold_dir'])\n"
                 "(d / 'model').mkdir(exist_ok=True)\n"
+                "# Record actual Colab runtime environment & GPU.\n"
+                "pkgs = {}\n"
+                "for name in (\n"
+                "    'numpy','pandas','pyarrow','scikit-learn',\n"
+                "    'lightgbm','xgboost','catboost','torch','pydantic',\n"
+                "):\n"
+                "    try:\n"
+                "        pkgs[name] = importlib.metadata.version(name)\n"
+                "    except importlib.metadata.PackageNotFoundError:\n"
+                "        pass\n"
+                "gpu_name = None\n"
+                "try:\n"
+                "    nv = subprocess.run(\n"
+                "        ['nvidia-smi','--query-gpu=name','--format=csv,noheader'],\n"
+                "        capture_output=True, text=True, timeout=5,\n"
+                "    )\n"
+                "    if nv.returncode == 0 and nv.stdout.strip():\n"
+                "        gpu_name = nv.stdout.strip().splitlines()[0]\n"
+                "except Exception:\n"
+                "    pass\n"
+                "env_info = {\n"
+                "    'backend': 'colab',\n"
+                "    'python': platform.python_version(),\n"
+                "    'platform': platform.platform(),\n"
+                "    'gpu': gpu_name,\n"
+                "    'packages': pkgs,\n"
+                "}\n"
+                "pathlib.Path(cfg['remote_env_json']).write_text(\n"
+                "    json.dumps(env_info, indent=2), encoding='utf-8'\n"
+                ")\n"
                 "bundle_path = d / 'source_bundle.tar.gz'\n"
                 "if bundle_path.is_file():\n"
                 "    with tarfile.open(bundle_path, 'r:gz') as tf:\n"
@@ -354,16 +406,20 @@ class ColabAdapter:
                 "            if bad or m.issym() or m.islnk():\n"
                 "                raise ValueError(f'Unsafe archive member: {m.name}')\n"
                 "        tf.extractall(d / 'src', filter='data')\n"
-                "train_df = pd.read_csv(cfg['remote_train_csv'])\n"
-                "folds_df = pd.read_parquet(cfg['remote_folds_parquet'])\n"
-                "fold_col = folds_df['fold'].to_numpy()\n"
-                "fidx = int(cfg['fold_idx'])\n"
                 "spec = dict(cfg['spec_template'])\n"
-                "train_path = d / 'train.csv'\n"
-                "valid_path = d / 'valid_features.csv'\n"
-                "train_df.loc[fold_col != fidx].to_csv(train_path, index=False)\n"
-                "train_df.loc[fold_col == fidx].drop(columns=[spec['target']]).to_csv("
-                "valid_path, index=False)\n"
+                "if cfg['per_fold_isolated']:\n"
+                "    train_path = pathlib.Path(cfg['remote_train_csv'])\n"
+                "    valid_path = pathlib.Path(cfg['remote_valid_features_csv'])\n"
+                "else:\n"
+                "    train_df = pd.read_csv(cfg['remote_train_csv'])\n"
+                "    folds_df = pd.read_parquet(cfg['remote_folds_parquet'])\n"
+                "    fold_col = folds_df['fold'].to_numpy()\n"
+                "    fidx = int(cfg['fold_idx'])\n"
+                "    train_path = d / 'train.csv'\n"
+                "    valid_path = d / 'valid_features.csv'\n"
+                "    train_df.loc[fold_col != fidx].to_csv(train_path, index=False)\n"
+                "    vdf = train_df.loc[fold_col == fidx].drop(columns=[spec['target']])\n"
+                "    vdf.to_csv(valid_path, index=False)\n"
                 "spec['train_path'] = str(train_path)\n"
                 "spec['valid_features_path'] = str(valid_path)\n"
                 "spec['prediction_output_path'] = cfg['remote_valid_pred']\n"
@@ -376,8 +432,18 @@ class ColabAdapter:
                 "    spec['test_prediction_output_path'] = None\n"
                 "spec_path = d / 'fold_spec.json'\n"
                 "spec_path.write_text(json.dumps(spec, indent=2), encoding='utf-8')\n"
-                "safe_env = {k: v for k, v in os.environ.items() "
-                "if k in ('PATH','LANG','LC_ALL','TERM','TZ','PYTHONUNBUFFERED')}\n"
+                "allow_keys = (\n"
+                "    'PATH','LANG','LC_ALL','TERM','TZ',\n"
+                "    'PYTHONUNBUFFERED','CUDA_VISIBLE_DEVICES',\n"
+                ")\n"
+                "safe_env = {k: v for k, v in os.environ.items() if k in allow_keys}\n"
+                "secret_pfx = (\n"
+                "    'KAGGLE_','GOOGLE_','CLOUDSDK_','OPENAI_',\n"
+                "    'GEMINI_','AGY_','HF_','WANDB_','MLFLOW_',\n"
+                ")\n"
+                "for key in list(safe_env):\n"
+                "    if key.upper().startswith(secret_pfx):\n"
+                "        safe_env.pop(key, None)\n"
                 "safe_env['HOME'] = str(d / '.home')\n"
                 "safe_env['TMPDIR'] = str(d / '.tmp')\n"
                 "(d / '.home').mkdir(exist_ok=True)\n"
@@ -395,21 +461,41 @@ class ColabAdapter:
                 "if proc.returncode != 0:\n"
                 "    msg = (proc.stderr or proc.stdout)[-1500:]\n"
                 "    raise RuntimeError(f'Remote fold failed (rc={proc.returncode}): {msg}')\n"
-                "has_test = bool(cfg['remote_test_pred'] and "
-                "pathlib.Path(cfg['remote_test_pred']).is_file())\n"
+                "rp = cfg['remote_test_pred']\n"
+                "has_test = bool(rp and pathlib.Path(rp).is_file())\n"
                 "print('FOLD_OK|' + ('HAS_TEST' if has_test else 'NO_TEST'))\n"
             )
             run_script = Path(tf.name)
         try:
             out = self.exec_python_file(
-                session_name, run_script, timeout_seconds=timeout_seconds + 60.0
+                session_name, run_script, timeout_seconds=timeout_seconds + 30.0
             )
+            if "FOLD_OK|" not in out:
+                raise ColabCliError(f"Remote fold {fold_idx} did not confirm success: {out[:500]}")
+
+            self.download(session_name, remote_valid_pred, local_valid_pred_out)
+            if local_test_pred_out is not None and "FOLD_OK|HAS_TEST" in out:
+                self.download(session_name, remote_test_pred, local_test_pred_out)
+            if local_env_out is not None:
+                try:
+                    self.download(session_name, remote_env_json, local_env_out)
+                except ColabCliError:
+                    pass
         finally:
             run_script.unlink(missing_ok=True)
-
-        if "FOLD_OK|" not in out:
-            raise ColabCliError(f"Remote fold {fold_idx} did not confirm success: {out[:500]}")
-
-        self.download(session_name, remote_valid_pred, local_valid_pred_out)
-        if local_test_pred_out is not None and "FOLD_OK|HAS_TEST" in out:
-            self.download(session_name, remote_test_pred, local_test_pred_out)
+            # Clean up per-fold training data and execution files on the VM so nothing lingers.
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".py", delete=False, encoding="utf-8"
+            ) as cf:
+                cf.write(
+                    "import shutil, pathlib\n"
+                    f"shutil.rmtree(pathlib.Path({remote_fold_dir!r}), ignore_errors=True)\n"
+                    "print('FOLD_CLEANED')\n"
+                )
+                clean_script = Path(cf.name)
+            try:
+                self.exec_python_file(session_name, clean_script, timeout_seconds=30.0)
+            except ColabCliError:
+                pass
+            finally:
+                clean_script.unlink(missing_ok=True)

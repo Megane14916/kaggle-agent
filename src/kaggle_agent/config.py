@@ -133,6 +133,7 @@ class ComputeConfig(BaseModel):
     max_session_cu: float = Field(default=15.0, gt=0)
     max_competition_cu: float = Field(default=100.0, gt=0)
     isolation_mode: Literal["auto", "bwrap", "docker", "restricted_env"] = "auto"
+    docker_image: str = "python:3.12-slim"
 
 
 class ExecutionConfig(BaseModel):

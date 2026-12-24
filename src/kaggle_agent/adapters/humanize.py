@@ -13,7 +13,7 @@ from typing import Any
 
 from kaggle_agent.budget import SessionBudgetTracker
 from kaggle_agent.config import AgentProfileConfig
-from kaggle_agent.state import atomic_write_json
+from kaggle_agent.state import atomic_write_json, get_process_start_time
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -82,6 +82,7 @@ def _run_managed_process(
     cwd: Path,
     timeout: float,
     pid_file: Path | None,
+    run_id: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Spawn `hmz` in its own process group so `stop` can terminate the entire tree."""
     kwargs: dict[str, Any] = {
@@ -94,12 +95,20 @@ def _run_managed_process(
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(argv, **kwargs)
     if pid_file is not None:
-        atomic_write_json(pid_file, {"pid": proc.pid, "pgid": proc.pid})
+        atomic_write_json(
+            pid_file,
+            {
+                "pid": proc.pid,
+                "pgid": proc.pid,
+                "start_time": get_process_start_time(proc.pid),
+                "run_id": run_id,
+            },
+        )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return subprocess.CompletedProcess(argv, proc.returncode, stdout=stdout, stderr=stderr)
     except subprocess.TimeoutExpired:
-        terminate_process_group(proc.pid)
+        terminate_process_group(proc.pid, expected_start_time=get_process_start_time(proc.pid))
         stdout, stderr = proc.communicate(timeout=10.0)
         return subprocess.CompletedProcess(argv, 124, stdout=stdout, stderr=stderr)
     finally:
@@ -107,10 +116,19 @@ def _run_managed_process(
             pid_file.unlink(missing_ok=True)
 
 
-def terminate_process_group(pid: int, *, grace_seconds: float = 5.0) -> bool:
-    """Send SIGTERM then SIGKILL to a process group (POSIX) or process (Windows)."""
+def terminate_process_group(
+    pid: int,
+    *,
+    grace_seconds: float = 5.0,
+    expected_start_time: str | None = None,
+) -> bool:
+    """Send SIGTERM then SIGKILL to a process group after guarding against PID reuse."""
     if pid <= 0:
         return False
+    if expected_start_time is not None:
+        actual_start = get_process_start_time(pid)
+        if actual_start is None or actual_start != expected_start_time:
+            return False
     try:
         if os.name == "posix":
             os.killpg(pid, signal.SIGTERM)
@@ -266,7 +284,9 @@ class HumanizeAdapter:
         test_profile: AgentProfileConfig | None = None,
         budget: SessionBudgetTracker | None = None,
         pid_file: Path | None = None,
+        run_id: str | None = None,
         max_expected_turns: int = 2,
+        gate_enforced_budget: bool = False,
     ) -> FixedKRunResult:
         active_profile = profile or test_profile
         if active_profile is not None:
@@ -283,10 +303,17 @@ class HumanizeAdapter:
         else:
             allowed = {first_model, second_model}
 
-        # Reserve worst-case turns + optional review turn inside the shared AI budget tracker.
+        # When GateServer enforces POST /turn/open directly, each turn is charged atomically
+        # at the boundary. Otherwise, reserve conservatively upfront without blind refunds.
         reserved = max(1, max_expected_turns)
-        if budget is not None:
+        if budget is not None and not gate_enforced_budget:
             budget.reserve_agent_invocations(reserved, role="hma_fixed_k")
+
+        # Clamp budget.duration to active_time_limit_seconds + minimal cleanup margin,
+        # capped strictly by remaining unified wall-clock deadline when a budget is attached.
+        budget_secs = int(active_time_limit_seconds + 20)
+        if budget is not None:
+            budget_secs = min(budget_secs, max(1, int(budget.remaining_total_seconds)))
 
         flow_args = self.build_fixed_k_args(
             first_model=first_model,
@@ -301,6 +328,7 @@ class HumanizeAdapter:
             cleanup_reserve_seconds=cleanup_reserve_seconds,
             rest_seconds=rest_seconds,
             poll_seconds=poll_seconds,
+            budget_duration_seconds=budget_secs,
         )
         # Validate configuration before spawning any agent session.
         self.check_fixed_k(workspace=workspace, flow_args=flow_args)
@@ -314,7 +342,11 @@ class HumanizeAdapter:
             "--json",
             task_prompt,
         ]
-        timeout_seconds = active_time_limit_seconds + 120.0
+        timeout_seconds = (
+            min(active_time_limit_seconds + 60.0, max(1.0, budget.remaining_total_seconds))
+            if budget is not None
+            else active_time_limit_seconds + 60.0
+        )
         if self.runner is not None:
             proc = self.runner(argv, cwd=str(workspace.resolve()), timeout=timeout_seconds)
         else:
@@ -323,6 +355,7 @@ class HumanizeAdapter:
                 cwd=workspace.resolve(),
                 timeout=timeout_seconds,
                 pid_file=pid_file,
+                run_id=run_id,
             )
 
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -342,18 +375,18 @@ class HumanizeAdapter:
         if (run_dir / "review.json").is_file():
             review_data = json.loads((run_dir / "review.json").read_text(encoding="utf-8"))
 
-        # Reconcile actual turn + review invocations against the pre-reserved budget.
-        actual_invocations = len(summary["sessions_seen"])
-        if budget is not None and actual_invocations < reserved:
-            budget.refund_agent_invocations(reserved - actual_invocations, role="hma_fixed_k")
-        elif budget is not None and actual_invocations > reserved:
-            # Record overage so subsequent stages cannot exceed the total limit.
-            try:
-                budget.reserve_agent_invocations(
-                    actual_invocations - reserved, role="hma_fixed_k_overage"
-                )
-            except Exception:
-                pass
+        # Never refund unused budget based on potentially incomplete NDJSON logs!
+        # Sync externally charged turns when GateServer enforces /turn/open; otherwise
+        # charge any observed overage and let BudgetExceededError propagate.
+        if budget is not None:
+            if gate_enforced_budget:
+                budget.sync_invocations_from_persisted()
+            else:
+                actual_invocations = max(len(summary["sessions_seen"]), len(turns_data))
+                if actual_invocations > reserved:
+                    budget.reserve_agent_invocations(
+                        actual_invocations - reserved, role="hma_fixed_k_overage"
+                    )
 
         raw_status = str(result_data.get("status", ""))
         if proc.returncode != 0:

@@ -11,7 +11,7 @@ import typer
 
 from kaggle_agent.adapters.colab import ColabAdapter
 from kaggle_agent.adapters.tracking import MLflowTracker
-from kaggle_agent.budget import BudgetExceededError
+from kaggle_agent.budget import BudgetExceededError, SessionBudgetTracker
 from kaggle_agent.config import load_config, normalize_slug
 from kaggle_agent.doctor import run_doctor
 from kaggle_agent.evaluation.auto_contract import (
@@ -219,10 +219,14 @@ def cmd_evaluate(
         Path | None,
         typer.Option("--gate-route", help="Optional path to .fixed-interrupt/route.json."),
     ] = None,
+    profile: Annotated[
+        Literal["test", "prod"], typer.Option("--profile", help="Isolation/safety profile.")
+    ] = "test",
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
     """Run a fold-by-fold evaluation (local, Colab, or via trusted gate) and log to MLflow."""
     cfg = load_config(config)
+    active_profile = cfg.get_profile(profile)
     if gate_route is not None:
         resp = evaluate_script_via_gate_route(
             gate_route,
@@ -264,7 +268,8 @@ def cmd_evaluate(
         colab_adapter=colab_adapter,
         colab_session=colab_session if backend == "colab" else None,
         isolation_mode=cfg.compute.isolation_mode,
-        allow_unisolated_eval=cfg.profiles.test.allow_unisolated_eval,
+        allow_unisolated_eval=active_profile.allow_unisolated_eval,
+        docker_image=cfg.compute.docker_image,
     )
     result = evaluator.run_experiment(
         script,
@@ -565,8 +570,9 @@ def cmd_resume(
         int | None, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
     ] = None,
     max_segments: Annotated[
-        int, typer.Option("--max-segments", min=1, help="Max outer strategy segments.")
-    ] = 1,
+        int | None,
+        typer.Option("--max-segments", min=1, help="Optional cap on outer strategy segments."),
+    ] = None,
     review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
     review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
     rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
@@ -818,8 +824,9 @@ def cmd_run(
         int | None, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
     ] = None,
     max_segments: Annotated[
-        int, typer.Option("--max-segments", min=1, help="Max outer strategy segments.")
-    ] = 1,
+        int | None,
+        typer.Option("--max-segments", min=1, help="Optional cap on outer strategy segments."),
+    ] = None,
     review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
     review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
     rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
@@ -868,6 +875,23 @@ def cmd_run(
         fetch_metadata=True,
         contract_options=contract_opts,
     )
+    # Create ONE shared budget tracker covering auto-contract, Strategist, HMA, and final summary.
+    total_wall = float(
+        duration_seconds
+        if duration_seconds is not None
+        else cfg.execution.default_duration_minutes * 60
+    )
+    finalize_reserve = float(cfg.execution.finalize_reserve_minutes * 60)
+    if finalize_reserve >= total_wall:
+        finalize_reserve = max(0.0, total_wall * 0.2)
+    shared_budget = SessionBudgetTracker(
+        paths=paths,
+        profile=active_profile,
+        compute=cfg.compute,
+        total_wall_seconds=total_wall,
+        finalize_reserve_seconds=finalize_reserve,
+        allow_gpu=allow_gpu,
+    )
     if contract is None:
         if no_ai_strategy:
             typer.echo(
@@ -889,7 +913,11 @@ def cmd_run(
                 default_n_splits=n_splits or cfg.evaluation.default_n_splits,
                 seed=seed or cfg.evaluation.seed,
                 profile=active_profile,
+                budget=shared_budget,
             )
+        except BudgetExceededError as exc:
+            typer.echo(f"Budget exceeded: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
         except UnsupportedCompetitionError as exc:
             typer.echo(f"Unsupported competition for automatic contract: {exc}", err=True)
             raise typer.Exit(code=1) from exc
@@ -919,6 +947,7 @@ def cmd_run(
             gather_intel=True,
             use_ai_strategy=not no_ai_strategy,
             max_segments=max_segments,
+            budget=shared_budget,
         )
     except BudgetExceededError as exc:
         typer.echo(f"Budget exceeded: {exc}", err=True)

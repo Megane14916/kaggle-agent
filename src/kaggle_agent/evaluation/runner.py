@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import importlib.metadata
 import json
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,7 +21,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
 from kaggle_agent.adapters.colab import ColabAdapter
-from kaggle_agent.adapters.tracking import MLflowTracker
+from kaggle_agent.adapters.tracking import LoggedRun, MLflowTracker
 from kaggle_agent.evaluation.contract import (
     PredictionValidationError,
     ValidationContract,
@@ -30,6 +33,7 @@ from kaggle_agent.evaluation.contract import (
 from kaggle_agent.evaluation.gate import submit_to_gate_route
 from kaggle_agent.evaluation.metrics import get_metric, is_better_score
 from kaggle_agent.isolation import (
+    IsolationError,
     IsolationMode,
     build_isolated_command,
     build_sanitized_env,
@@ -40,6 +44,7 @@ from kaggle_agent.state import (
     allocate_experiment_id,
     atomic_write_json,
     competition_lock,
+    is_stop_requested,
     load_pipeline_state,
     record_event,
     save_pipeline_state,
@@ -74,10 +79,24 @@ class EvaluationResult(BaseModel):
     colab_session: str | None = None
     gate_submission_id: str | None = None
     has_test_preds: bool = False
+    fingerprint: str | None = None
 
 
 class ExperimentExecutionError(RuntimeError):
     """Raised when a training script fails, times out, or produces invalid outputs."""
+
+
+class DuplicateExperimentError(RuntimeError):
+    """Raised BEFORE training when an identical committed experiment already exists."""
+
+    def __init__(self, fingerprint: str, existing_run: LoggedRun) -> None:
+        self.fingerprint = fingerprint
+        self.existing_run = existing_run
+        super().__init__(
+            f"Duplicate experiment detected before training "
+            f"(fingerprint={fingerprint[:12]}, existing={existing_run.experiment_id}, "
+            f"score={existing_run.score:.6f})."
+        )
 
 
 def _workspace_git_info(workspace: Path) -> tuple[str | None, bool, str | None]:
@@ -121,26 +140,95 @@ def _collect_environment_versions() -> dict[str, Any]:
     }
 
 
+def _iter_source_files(source_dir: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for file_path in sorted(source_dir.rglob("*")):
+        if not file_path.is_file() or file_path.is_symlink():
+            continue
+        rel = file_path.relative_to(source_dir)
+        if any(part in _IGNORED_BUNDLE_PARTS for part in rel.parts):
+            continue
+        if rel.name.startswith(".env") or rel.name.endswith(".key") or rel.name == "kaggle.json":
+            continue
+        found.append((rel.as_posix(), file_path))
+    return found
+
+
+def compute_experiment_fingerprint(
+    *,
+    script_sha256: str,
+    source_dir: Path | None,
+    params: dict[str, Any],
+    contract: ValidationContract,
+    backend: str,
+) -> str:
+    """Compute a deterministic content fingerprint independent of mtimes/tar metadata."""
+    source_digests: list[dict[str, str]] = []
+    if source_dir is not None and source_dir.is_dir():
+        for rel_name, fpath in _iter_source_files(source_dir):
+            source_digests.append({"path": rel_name, "sha256": sha256_file(fpath)})
+    payload = {
+        "script_sha256": script_sha256,
+        "source_files": source_digests,
+        "params": params,
+        "validation_version": contract.version,
+        "cv_strategy": contract.cv_strategy,
+        "metric": contract.metric,
+        "seed": contract.seed,
+        "data_sha256": contract.data_sha256,
+        "folds_sha256": contract.folds_sha256,
+        "backend": backend,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def create_source_bundle(source_dir: Path, dest_archive: Path) -> list[str]:
-    """Archive multi-file source code deterministically, skipping caches, data, and secrets."""
+    """Archive multi-file source code deterministically (zeroed mtime/uid/gid), skipping secrets."""
     included: list[str] = []
     dest_archive.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(dest_archive, "w:gz") as tf:
-        for file_path in sorted(source_dir.rglob("*")):
-            if not file_path.is_file() or file_path.is_symlink():
-                continue
-            rel = file_path.relative_to(source_dir)
-            if any(part in _IGNORED_BUNDLE_PARTS for part in rel.parts):
-                continue
-            if (
-                rel.name.startswith(".env")
-                or rel.name.endswith(".key")
-                or rel.name == "kaggle.json"
-            ):
-                continue
-            tf.add(file_path, arcname=rel.as_posix(), recursive=False)
-            included.append(rel.as_posix())
+    with dest_archive.open("wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
+            with tarfile.open(fileobj=gz_out, mode="w") as tf:
+                for rel_name, file_path in _iter_source_files(source_dir):
+                    data = file_path.read_bytes()
+                    info = tarfile.TarInfo(name=rel_name)
+                    info.size = len(data)
+                    info.mode = 0o644
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    import io
+
+                    tf.addfile(info, io.BytesIO(data))
+                    included.append(rel_name)
     return included
+
+
+def restore_experiment_code(paths: CompetitionPaths, experiment_id: str, dest_dir: Path) -> Path:
+    """Restore saved script and multi-file source bundle from an experiment's artifacts."""
+    eval_dir = paths.sessions / "evaluations" / experiment_id
+    manifest_path = eval_dir / "artifact_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"artifact_manifest.json not found for {experiment_id}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    bundle = eval_dir / "source_bundle.tar.gz"
+    if bundle.is_file():
+        expected = manifest.get("files", {}).get("source_bundle.tar.gz")
+        if expected and sha256_file(bundle) != expected:
+            raise ExperimentExecutionError(
+                f"source_bundle.tar.gz hash mismatch for {experiment_id}"
+            )
+        safe_extract_bundle(bundle, dest_dir / "src")
+    script_files = sorted(eval_dir.glob("script_*.py"))
+    if not script_files:
+        raise FileNotFoundError(f"Saved script snapshot not found for {experiment_id}")
+    restored_script = dest_dir / script_files[0].name.removeprefix("script_")
+    shutil.copyfile(script_files[0], restored_script)
+    return restored_script
 
 
 def safe_extract_bundle(archive_path: Path, dest_dir: Path) -> None:
@@ -179,6 +267,7 @@ class LocalEvaluator:
         colab_session: str | None = None,
         isolation_mode: IsolationMode = "auto",
         allow_unisolated_eval: bool = True,
+        docker_image: str = "python:3.12-slim",
     ) -> None:
         self.paths = paths
         self.python_executable = python_executable or sys.executable
@@ -189,6 +278,7 @@ class LocalEvaluator:
         self.colab_session = colab_session
         self.isolation_mode = isolation_mode
         self.allow_unisolated_eval = allow_unisolated_eval
+        self.docker_image = docker_image
 
     def run_experiment(
         self,
@@ -200,32 +290,70 @@ class LocalEvaluator:
         hypothesis: str | None = None,
         change_summary: str | None = None,
         gate_route_path: Path | None = None,
+        allow_duplicate: bool = False,
+        max_deadline_monotonic: float | None = None,
     ) -> EvaluationResult:
         resolved_script = script_path.resolve()
         if not resolved_script.is_file():
             raise FileNotFoundError(f"Training script not found: {resolved_script}")
         if resolved_script.is_symlink():
             raise ExperimentExecutionError(f"Refusing symlink training script: {resolved_script}")
+        if is_stop_requested(self.paths):
+            raise ExperimentExecutionError("Stop requested before starting experiment.")
 
         with competition_lock(self.paths):
             contract = load_validation_contract(self.paths)
             verify_contract_integrity(self.paths, contract)
-            exp_id = allocate_experiment_id(self.paths)
+            backend_name = "colab" if self.colab_adapter is not None else "local"
+            if backend_name == "colab" and not self.allow_unisolated_eval:
+                raise IsolationError(
+                    "Colab execution runs as a single VM user (strong OS isolation unavailable) "
+                    "and allow_unisolated_eval=False forbids unisolated evaluation."
+                )
             resolved_src = (
                 source_dir.resolve()
                 if source_dir is not None and source_dir.is_dir()
                 else (self.paths.src_dir if self.paths.src_dir.is_dir() else None)
             )
+            script_sha = sha256_file(resolved_script)
+            run_params = params or {}
+            fingerprint = compute_experiment_fingerprint(
+                script_sha256=script_sha,
+                source_dir=resolved_src,
+                params=run_params,
+                contract=contract,
+                backend=backend_name,
+            )
+            if not allow_duplicate and self.paths.mlflow_db.is_file():
+                existing = MLflowTracker(self.paths).find_committed_by_fingerprint(
+                    fingerprint, validation_version=contract.version
+                )
+                if existing is not None:
+                    record_event(
+                        self.paths,
+                        "experiment.duplicate_skipped",
+                        details={
+                            "fingerprint": fingerprint,
+                            "existing_experiment_id": existing.experiment_id,
+                            "existing_score": existing.score,
+                        },
+                    )
+                    raise DuplicateExperimentError(fingerprint, existing)
+
+            exp_id = allocate_experiment_id(self.paths)
             return self._execute_locked(
                 exp_id=exp_id,
                 script_path=resolved_script,
+                script_sha=script_sha,
+                fingerprint=fingerprint,
                 source_dir=resolved_src,
                 contract=contract,
-                params=params or {},
+                params=run_params,
                 tags=tags or {},
                 hypothesis=hypothesis,
                 change_summary=change_summary,
                 gate_route_path=gate_route_path,
+                max_deadline_monotonic=max_deadline_monotonic,
             )
 
     def _execute_locked(
@@ -233,6 +361,8 @@ class LocalEvaluator:
         *,
         exp_id: str,
         script_path: Path,
+        script_sha: str,
+        fingerprint: str,
         source_dir: Path | None,
         contract: ValidationContract,
         params: dict[str, Any],
@@ -240,6 +370,7 @@ class LocalEvaluator:
         hypothesis: str | None,
         change_summary: str | None,
         gate_route_path: Path | None,
+        max_deadline_monotonic: float | None,
     ) -> EvaluationResult:
         metric_spec = get_metric(contract.metric)
         backend_name = "colab" if self.colab_adapter is not None else "local"
@@ -249,14 +380,16 @@ class LocalEvaluator:
             else None
         )
         isolation_level = (
-            isolation_plan.level if isolation_plan is not None else "colab_remote_sanitized_env"
+            isolation_plan.level if isolation_plan is not None else "colab_label_stripped_env"
         )
         git_commit, git_dirty, git_diff = _workspace_git_info(self.paths.workspace)
-        script_sha = sha256_file(script_path)
         exp_dir = self.paths.sessions / "evaluations" / exp_id
         exp_dir.mkdir(parents=True, exist_ok=True)
 
-        # Snapshot multi-file source code + environment versions + git diff for reproducibility.
+        # Snapshot the exact script & multi-file source bundle BEFORE any fold runs so
+        # mid-run edits to workspace cannot mutate what gets evaluated or logged.
+        script_snapshot = exp_dir / f"script_{script_path.name}"
+        script_snapshot.write_bytes(script_path.read_bytes())
         source_bundle_path: Path | None = None
         bundled_files: list[str] = []
         if source_dir is not None and source_dir.is_dir():
@@ -265,7 +398,8 @@ class LocalEvaluator:
             if bundled_files:
                 source_bundle_path = bundle_candidate
         env_path = exp_dir / "environment.json"
-        atomic_write_json(env_path, _collect_environment_versions())
+        if backend_name == "local":
+            atomic_write_json(env_path, _collect_environment_versions())
         diff_path: Path | None = None
         if git_diff:
             diff_path = exp_dir / "git_diff.patch"
@@ -279,6 +413,7 @@ class LocalEvaluator:
             details={
                 "script": str(script_path),
                 "script_sha256": script_sha,
+                "fingerprint": fingerprint,
                 "validation_version": contract.version,
                 "backend": backend_name,
                 "isolation_level": isolation_level,
@@ -289,8 +424,12 @@ class LocalEvaluator:
             },
         )
         started = time.monotonic()
-        # Single wall-clock deadline spanning data sync, prep, and ALL folds!
+        # Single wall-clock deadline spanning data sync, prep, and ALL folds,
+        # further clamped to the outer run's monotonic deadline when provided.
         exp_deadline = started + self.timeout_seconds
+        if max_deadline_monotonic is not None:
+            exp_deadline = min(exp_deadline, max_deadline_monotonic)
+        effective_budget_secs = max(0.0, exp_deadline - started)
         record_event(
             self.paths,
             "experiment.running",
@@ -310,34 +449,31 @@ class LocalEvaluator:
             test_path = self.paths.data / contract.test_file if contract.test_file else None
             test_df = pd.read_csv(test_path) if (test_path and test_path.is_file()) else None
 
-            remote_train_csv = ""
-            remote_folds_parquet = ""
+            # On Colab, cache ONLY unlabeled test.csv on the VM; per-fold train/valid_features
+            # are uploaded per fold with validation targets kept strictly local!
             remote_test_csv: str | None = None
             if self.colab_adapter is not None and self.colab_session is not None:
-                _remaining_or_raise(exp_deadline, exp_id, self.timeout_seconds)
-                remote_split_dir = f"/content/kaggle_agent/{self.paths.slug}/_trusted_split"
-                remote_train_csv = f"{remote_split_dir}/{contract.train_file}"
-                remote_folds_parquet = f"{remote_split_dir}/{contract.folds_manifest}"
-                files_to_sync = [
-                    (self.paths.data / contract.train_file, remote_train_csv),
-                    (self.paths.trusted / contract.folds_manifest, remote_folds_parquet),
-                ]
+                _remaining_or_raise(exp_deadline, exp_id, effective_budget_secs)
                 if test_path is not None and test_path.is_file() and contract.test_file:
-                    remote_test_csv = f"{remote_split_dir}/{contract.test_file}"
-                    files_to_sync.append((test_path, remote_test_csv))
-                sync_key = f"{contract.data_sha256}:{contract.folds_sha256}"
-                uploaded = self.colab_adapter.ensure_data_synced(
-                    self.colab_session,
-                    self.paths,
-                    sync_key,
-                    files_to_sync,
-                )
-                record_event(
-                    self.paths,
-                    "colab.data_synced",
-                    experiment_id=exp_id,
-                    details={"session": self.colab_session, "uploaded": uploaded},
-                )
+                    remote_cache_dir = f"/content/kaggle_agent/{self.paths.slug}/cache"
+                    remote_test_csv = f"{remote_cache_dir}/{contract.test_file}"
+                    test_sha = sha256_file(test_path)
+                    uploaded = self.colab_adapter.ensure_data_synced(
+                        self.colab_session,
+                        self.paths,
+                        f"test_only:{test_sha}",
+                        [(test_path, remote_test_csv)],
+                    )
+                    record_event(
+                        self.paths,
+                        "colab.data_synced",
+                        experiment_id=exp_id,
+                        details={
+                            "session": self.colab_session,
+                            "uploaded": uploaded,
+                            "scope": "test_only_labels_local",
+                        },
+                    )
 
             fold_col = folds_df["fold"].to_numpy()
             oof_preds = np.full(len(train_df), np.nan, dtype=np.float64)
@@ -345,7 +481,9 @@ class LocalEvaluator:
             test_fold_preds: list[np.ndarray] = []
 
             for fold_idx in range(contract.n_splits):
-                remaining_secs = _remaining_or_raise(exp_deadline, exp_id, self.timeout_seconds)
+                if is_stop_requested(self.paths):
+                    raise ExperimentExecutionError("Stop requested during experiment folds.")
+                remaining_secs = _remaining_or_raise(exp_deadline, exp_id, effective_budget_secs)
                 train_mask = fold_col != fold_idx
                 valid_mask = fold_col == fold_idx
                 if not np.any(valid_mask):
@@ -355,6 +493,12 @@ class LocalEvaluator:
                     fold_dir = Path(tmp_dir_str)
                     pred_out_path = fold_dir / "valid_preds.csv"
                     test_pred_out_path = fold_dir / "test_preds.csv"
+                    fold_train_path = fold_dir / "train.csv"
+                    fold_valid_path = fold_dir / "valid_features.csv"
+
+                    train_df.loc[train_mask].to_csv(fold_train_path, index=False)
+                    valid_features = train_df.loc[valid_mask].drop(columns=[contract.target])
+                    valid_features.to_csv(fold_valid_path, index=False)
 
                     spec_template: dict[str, Any] = {
                         "experiment_id": exp_id,
@@ -377,9 +521,7 @@ class LocalEvaluator:
                             slug=self.paths.slug,
                             exp_id=exp_id,
                             fold_idx=fold_idx,
-                            script_path=script_path,
-                            remote_train_csv=remote_train_csv,
-                            remote_folds_parquet=remote_folds_parquet,
+                            script_path=script_snapshot,
                             remote_test_csv=remote_test_csv,
                             spec_template=spec_template,
                             local_valid_pred_out=pred_out_path,
@@ -388,40 +530,58 @@ class LocalEvaluator:
                             ),
                             timeout_seconds=remaining_secs,
                             source_bundle_path=source_bundle_path,
+                            local_fold_train_csv=fold_train_path,
+                            local_fold_valid_features_csv=fold_valid_path,
+                            local_env_out=env_path if fold_idx == 0 else None,
                         )
                     else:
                         assert isolation_plan is not None
-                        fold_train_path = fold_dir / "train.csv"
-                        fold_valid_path = fold_dir / "valid_features.csv"
                         fold_test_path = fold_dir / "test.csv"
                         fold_script_copy = fold_dir / script_path.name
-                        fold_script_copy.write_bytes(script_path.read_bytes())
+                        fold_script_copy.write_bytes(script_snapshot.read_bytes())
                         model_dir = fold_dir / "model"
                         model_dir.mkdir()
                         extra_pp: str | None = None
+                        has_src_dir = False
                         if source_bundle_path is not None:
                             src_extract = fold_dir / "src"
                             safe_extract_bundle(source_bundle_path, src_extract)
                             extra_pp = str(src_extract)
+                            has_src_dir = True
 
-                        train_df.loc[train_mask].to_csv(fold_train_path, index=False)
-                        valid_features = train_df.loc[valid_mask].drop(columns=[contract.target])
-                        valid_features.to_csv(fold_valid_path, index=False)
-
-                        spec_payload = {
-                            **spec_template,
-                            "train_path": str(fold_train_path),
-                            "valid_features_path": str(fold_valid_path),
-                            "prediction_output_path": str(pred_out_path),
-                            "model_artifact_dir": str(model_dir),
-                        }
-                        if test_df is not None:
-                            test_df.to_csv(fold_test_path, index=False)
-                            spec_payload["test_path"] = str(fold_test_path)
-                            spec_payload["test_prediction_output_path"] = str(test_pred_out_path)
+                        use_docker_paths = isolation_plan.level == "docker"
+                        if use_docker_paths:
+                            spec_payload = {
+                                **spec_template,
+                                "train_path": "/work/train.csv",
+                                "valid_features_path": "/work/valid_features.csv",
+                                "prediction_output_path": "/work/valid_preds.csv",
+                                "model_artifact_dir": "/work/model",
+                            }
+                            if test_df is not None:
+                                test_df.to_csv(fold_test_path, index=False)
+                                spec_payload["test_path"] = "/work/test.csv"
+                                spec_payload["test_prediction_output_path"] = "/work/test_preds.csv"
+                            else:
+                                spec_payload["test_path"] = None
+                                spec_payload["test_prediction_output_path"] = None
                         else:
-                            spec_payload["test_path"] = None
-                            spec_payload["test_prediction_output_path"] = None
+                            spec_payload = {
+                                **spec_template,
+                                "train_path": str(fold_train_path),
+                                "valid_features_path": str(fold_valid_path),
+                                "prediction_output_path": str(pred_out_path),
+                                "model_artifact_dir": str(model_dir),
+                            }
+                            if test_df is not None:
+                                test_df.to_csv(fold_test_path, index=False)
+                                spec_payload["test_path"] = str(fold_test_path)
+                                spec_payload["test_prediction_output_path"] = str(
+                                    test_pred_out_path
+                                )
+                            else:
+                                spec_payload["test_path"] = None
+                                spec_payload["test_prediction_output_path"] = None
 
                         fold_spec_path = fold_dir / "fold_spec.json"
                         atomic_write_json(fold_spec_path, spec_payload)
@@ -434,6 +594,8 @@ class LocalEvaluator:
                             fold_spec_path=fold_spec_path,
                             fold_dir=fold_dir,
                             python_env_root=py_env_root,
+                            docker_image=self.docker_image,
+                            has_src_dir=has_src_dir,
                         )
                         proc = subprocess.run(
                             cmd,
@@ -493,6 +655,14 @@ class LocalEvaluator:
             oof_path = exp_dir / "oof.csv"
             oof_frame.to_csv(oof_path, index=False)
 
+            if not env_path.is_file():
+                atomic_write_json(
+                    env_path,
+                    {
+                        "backend": backend_name,
+                        "note": "remote environment capture unavailable",
+                    },
+                )
             artifacts: list[Path] = [oof_path, env_path]
             manifest_files: dict[str, str] = {
                 "oof.csv": sha256_file(oof_path),
@@ -519,8 +689,6 @@ class LocalEvaluator:
                 manifest_files["test_preds.csv"] = sha256_file(test_out_path)
                 has_test_preds = True
 
-            script_snapshot = exp_dir / f"script_{script_path.name}"
-            script_snapshot.write_bytes(script_path.read_bytes())
             artifacts.append(script_snapshot)
 
             duration_seconds = round(time.monotonic() - started, 3)
@@ -530,6 +698,7 @@ class LocalEvaluator:
                 manifest_path,
                 {
                     "experiment_id": exp_id,
+                    "fingerprint": fingerprint,
                     "validation_version": contract.version,
                     "data_sha256": contract.data_sha256,
                     "folds_sha256": contract.folds_sha256,
@@ -572,6 +741,7 @@ class LocalEvaluator:
             run_tags = {
                 **tags,
                 "kaggle_agent.backend": backend_name,
+                "kaggle_agent.fingerprint": fingerprint,
                 "kaggle_agent.isolation_level": isolation_level,
                 "kaggle_agent.has_test_preds": "true" if has_test_preds else "false",
                 "kaggle_agent.git_dirty": "true" if git_dirty else "false",
@@ -673,6 +843,7 @@ class LocalEvaluator:
                 colab_session=self.colab_session,
                 gate_submission_id=gate_submission_id,
                 has_test_preds=has_test_preds,
+                fingerprint=fingerprint,
             )
         except subprocess.TimeoutExpired as exc:
             record_event(

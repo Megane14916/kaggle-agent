@@ -35,6 +35,11 @@ def _read_text_clipped(path: Path, max_chars: int) -> str:
     return text[: max_chars - 40].rstrip() + "\n...（長すぎるため以降省略）"
 
 
+def _latest_lb_snapshot(paths: CompetitionPaths) -> dict[str, Any] | None:
+    rows = read_jsonl(paths.lb_history_file)
+    return rows[-1] if rows else None
+
+
 def render_status_md(
     metadata: CompetitionMetadata,
     state: PipelineState,
@@ -43,8 +48,9 @@ def render_status_md(
     top_runs: list[LoggedRun],
     recent_runs: list[LoggedRun] | None = None,
     failed_events: list[dict[str, Any]] | None = None,
+    lb_snapshot: dict[str, Any] | None = None,
 ) -> str:
-    """Deterministically generate STATUS.md from factual state and MLflow runs."""
+    """Deterministically generate STATUS.md from factual state, LB analysis, and MLflow runs."""
     best_line = (
         f"{state.best_experiment_id} "
         f"({state.best_metric}: {state.best_score:.6f}, {state.best_direction})"
@@ -74,6 +80,7 @@ def render_status_md(
         f"- 締切: {metadata.deadline or 'unknown'}",
         f"- 参加チーム数: {metadata.team_count if metadata.team_count is not None else 'unknown'}",
         f"- 最新順位 (Public LB): {metadata.user_rank if metadata.user_rank else 'unknown'}",
+        f"- 最新 Public LB スコア: {metadata.public_lb_score or 'unknown'}",
         f"- Public LB 最高スコア (Top 1): {metadata.top_lb_score or 'unknown'}",
         (
             f"- 残り提出可能回数: {metadata.num_allowed_submissions_now}"
@@ -85,9 +92,50 @@ def render_status_md(
         f"- 外部情報更新日時 (UTC): {metadata.last_refreshed_at or metadata.fetched_at}",
         f"- 更新日時 (UTC): {utc_now_iso()}",
         "",
-        "## 上位実験（MLflow 正本・観測事実）",
-        "",
     ]
+    if lb_snapshot:
+        lines.extend(["## リーダーボード分析（暫定目安・Public LB 診断用）", ""])
+        if lb_snapshot.get("is_stale"):
+            lines.append(
+                f"- **注意**: 一部または全部の情報が古い可能性があります"
+                f"（取得日時: {lb_snapshot.get('fetched_at') or 'unknown'}）。"
+            )
+        if lb_snapshot.get("top_percent") is not None:
+            lines.append(f"- 上位位置: 上位 {lb_snapshot['top_percent']}%")
+        eligible = lb_snapshot.get("medal_eligible")
+        lines.append(
+            f"- メダル対象: {eligible if eligible is not None else 'unknown'}"
+        )
+        thresholds = lb_snapshot.get("medal_thresholds")
+        medal_scores = lb_snapshot.get("medal_scores") or {}
+        medal_gaps = lb_snapshot.get("medal_score_gaps") or {}
+        if thresholds:
+            lines.append("- メダル境界（開催中の暫定値）:")
+            for medal, key in (("Gold", "gold"), ("Silver", "silver"), ("Bronze", "bronze")):
+                rank = thresholds.get(f"{key}_rank")
+                sc = medal_scores.get(key)
+                gap = medal_gaps.get(key)
+                if rank is None:
+                    lines.append(f"  - {medal}: 対象外（チーム数不足）")
+                else:
+                    sc_txt = f"{sc:.6f}" if isinstance(sc, (int, float)) else "unknown"
+                    gap_txt = f"{gap:+.6f}" if isinstance(gap, (int, float)) else "unknown"
+                    lines.append(f"  - {medal}: {rank}位 (スコア={sc_txt}, 自分との差={gap_txt})")
+        matched_exp = lb_snapshot.get("matched_experiment_id")
+        if matched_exp and lb_snapshot.get("cv_lb_delta") is not None:
+            lines.append(
+                f"- 同一候補 CV vs Public LB (`{matched_exp}`): "
+                f"CV={lb_snapshot.get('matched_cv'):.6f}, "
+                f"LB={lb_snapshot.get('user_score'):.6f}, "
+                f"差={lb_snapshot['cv_lb_delta']:+.6f}"
+            )
+        field_status = metadata.field_status or lb_snapshot.get("field_status") or {}
+        stale_fields = [k for k, v in field_status.items() if not v.get("ok")]
+        if stale_fields:
+            lines.append(f"- 取得失敗/未更新フィールド: {', '.join(stale_fields)}")
+        lines.append("")
+
+    lines.extend(["## 上位実験（MLflow 正本・観測事実）", ""])
     if top_runs:
         for run in top_runs:
             dur = f"{run.duration_seconds:.1f}s" if run.duration_seconds is not None else "unknown"
@@ -143,6 +191,7 @@ def refresh_status_md(paths: CompetitionPaths, *, top_n: int = 10) -> str:
         top_runs=top_runs,
         recent_runs=recent_runs,
         failed_events=failed_events,
+        lb_snapshot=_latest_lb_snapshot(paths),
     )
     atomic_write_text(paths.workspace / "STATUS.md", content)
     return content
@@ -160,17 +209,21 @@ def build_bounded_context(
     """
     refresh_status_md(paths, top_n=top_n)
     per_doc_limits = [
-        ("STATUS.md (事実・MLflow正本)", paths.workspace / "STATUS.md", 5_000),
-        ("STRATEGY.md (前回方針)", paths.workspace / "STRATEGY.md", 4_500),
-        ("HANDOFF.md (引き継ぎ)", paths.workspace / "HANDOFF.md", 3_500),
-        ("KNOWLEDGE.md (AI整理済み知見)", paths.workspace / "KNOWLEDGE.md", 8_000),
-        ("research/intel_manifest.json (非信頼外部情報)", paths.intel_manifest_file, 2_500),
-        ("TASK.md (概要・規約)", paths.workspace / "TASK.md", 9_000),
+        ("STATUS.md (事実・MLflow正本・LB分析)", paths.workspace / "STATUS.md", 6_000),
+        ("STRATEGY.md (前回方針)", paths.workspace / "STRATEGY.md", 4_000),
+        ("HANDOFF.md (引き継ぎ)", paths.workspace / "HANDOFF.md", 3_000),
+        ("KNOWLEDGE.md (AI整理済み知見)", paths.workspace / "KNOWLEDGE.md", 7_000),
+        ("research/PUBLIC_INTEL.md (非信頼外部情報ダイジェスト)", paths.public_intel_file, 6_000),
+        ("research/intel_manifest.json (出典メタデータ)", paths.intel_manifest_file, 1_500),
+        ("TASK.md (概要・規約)", paths.workspace / "TASK.md", 8_000),
     ]
     sections: list[str] = []
     used = 0
     for title, doc_path, limit in per_doc_limits:
-        if not doc_path.is_file() and doc_path == paths.intel_manifest_file:
+        if not doc_path.is_file() and doc_path in {
+            paths.intel_manifest_file,
+            paths.public_intel_file,
+        }:
             continue
         remaining = max_chars - used
         if remaining <= 200:

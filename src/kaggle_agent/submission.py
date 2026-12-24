@@ -130,39 +130,81 @@ def _verify_candidate_provenance(
     contract: ValidationContract,
     test_preds_path: Path,
 ) -> None:
-    """Verify MLflow status, validation_version match, and artifact manifest SHA-256."""
+    """Fail-closed provenance check: manifest, hashes, contract version, and MLflow run."""
     eval_dir = paths.sessions / "evaluations" / experiment_id
     manifest_path = eval_dir / "artifact_manifest.json"
-    if manifest_path.is_file():
+    if not manifest_path.is_file():
+        raise SubmissionError(
+            f"Missing artifact_manifest.json for candidate {experiment_id}; refusing submit."
+        )
+    try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest_ver = manifest.get("validation_version")
-        if manifest_ver is not None and int(manifest_ver) != contract.version:
-            raise SubmissionError(
-                f"Candidate {experiment_id} was evaluated under validation contract "
-                f"v{manifest_ver}, but active contract is v{contract.version}."
-            )
-        expected_hash = manifest.get("files", {}).get("test_preds.csv")
-        if expected_hash is not None:
-            actual_hash = sha256_file(test_preds_path)
-            if actual_hash != expected_hash:
-                raise SubmissionError(
-                    f"Artifact hash mismatch for {experiment_id}/test_preds.csv: "
-                    f"expected {expected_hash}, got {actual_hash}."
-                )
+    except (OSError, ValueError) as exc:
+        raise SubmissionError(
+            f"Invalid artifact_manifest.json for {experiment_id}: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise SubmissionError(f"artifact_manifest.json for {experiment_id} must be a JSON object.")
 
-    if paths.mlflow_db.is_file():
-        tracker = MLflowTracker(paths)
-        runs = {r.experiment_id: r for r in tracker.list_runs()}
-        run = runs.get(experiment_id)
-        if run is None:
-            raise SubmissionError(
-                f"Candidate {experiment_id} is not a finished, committed MLflow experiment."
-            )
-        if run.validation_version is not None and run.validation_version != contract.version:
-            raise SubmissionError(
-                f"MLflow validation_version mismatch for {experiment_id}: "
-                f"v{run.validation_version} != v{contract.version}."
-            )
+    manifest_ver = manifest.get("validation_version")
+    if manifest_ver is None or isinstance(manifest_ver, bool):
+        raise SubmissionError(
+            f"artifact_manifest.json for {experiment_id} missing validation_version."
+        )
+    if int(manifest_ver) != contract.version:
+        raise SubmissionError(
+            f"Candidate {experiment_id} was evaluated under validation contract "
+            f"v{manifest_ver}, but active contract is v{contract.version}."
+        )
+
+    files_map = manifest.get("files")
+    if not isinstance(files_map, dict):
+        raise SubmissionError(
+            f"artifact_manifest.json for {experiment_id} missing 'files' digest map."
+        )
+    expected_test_hash = files_map.get("test_preds.csv")
+    if not isinstance(expected_test_hash, str) or len(expected_test_hash) != 64:
+        raise SubmissionError(
+            f"artifact_manifest.json for {experiment_id} missing valid test_preds.csv SHA-256."
+        )
+    actual_test_hash = sha256_file(test_preds_path)
+    if actual_test_hash != expected_test_hash:
+        raise SubmissionError(
+            f"Artifact hash mismatch for {experiment_id}/test_preds.csv: "
+            f"expected {expected_test_hash}, got {actual_test_hash}."
+        )
+
+    expected_oof_hash = files_map.get("oof.csv")
+    oof_path = eval_dir / "oof.csv"
+    if not isinstance(expected_oof_hash, str) or len(expected_oof_hash) != 64:
+        raise SubmissionError(
+            f"artifact_manifest.json for {experiment_id} missing valid oof.csv SHA-256."
+        )
+    if not oof_path.is_file():
+        raise SubmissionError(f"Missing oof.csv for candidate {experiment_id}; refusing submit.")
+    actual_oof_hash = sha256_file(oof_path)
+    if actual_oof_hash != expected_oof_hash:
+        raise SubmissionError(
+            f"Artifact hash mismatch for {experiment_id}/oof.csv: "
+            f"expected {expected_oof_hash}, got {actual_oof_hash}."
+        )
+
+    if not paths.mlflow_db.is_file():
+        raise SubmissionError(
+            f"MLflow tracking database missing ({paths.mlflow_db}); cannot verify {experiment_id}."
+        )
+    tracker = MLflowTracker(paths)
+    runs = {r.experiment_id: r for r in tracker.list_runs()}
+    run = runs.get(experiment_id)
+    if run is None:
+        raise SubmissionError(
+            f"Candidate {experiment_id} is not a finished, committed MLflow experiment."
+        )
+    if run.validation_version is None or run.validation_version != contract.version:
+        raise SubmissionError(
+            f"MLflow validation_version mismatch for {experiment_id}: "
+            f"v{run.validation_version} != v{contract.version}."
+        )
 
 
 def build_submission_candidate(
@@ -231,6 +273,37 @@ def _known_hashes(paths: CompetitionPaths) -> dict[str, dict[str, Any]]:
     return seen
 
 
+def count_ledger_submissions(paths: CompetitionPaths, *, utc_day: str | None = None) -> int:
+    """Count distinct submissions in the persisted ledger for the active UTC day or pending.
+
+    Because this reads `state/submissions.jsonl` directly, restarting the CLI cannot reset
+    `max_submissions_per_session`.
+    """
+    day = utc_day or utc_now_iso()[:10]
+    active_statuses = {
+        "PENDING_REQUEST",
+        "PENDING_RECONCILE",
+        "PENDING",
+        "COMPLETE",
+        "SUCCEEDED",
+        "SUBMITTED",
+    }
+    latest_by_hash: dict[str, dict[str, Any]] = {}
+    for row in read_jsonl(paths.submissions_file):
+        digest = row.get("candidate_sha256")
+        if isinstance(digest, str) and digest:
+            latest_by_hash[digest] = row
+    count = 0
+    for row in latest_by_hash.values():
+        status = str(row.get("status", "")).upper()
+        if status not in active_statuses:
+            continue
+        ts = str(row.get("timestamp", ""))
+        if status in {"PENDING_REQUEST", "PENDING_RECONCILE", "PENDING"} or ts.startswith(day):
+            count += 1
+    return count
+
+
 def submit_candidate(
     paths: CompetitionPaths,
     *,
@@ -240,10 +313,10 @@ def submit_candidate(
     message: str | None = None,
     kaggle_adapter: KaggleAdapter | None = None,
     max_submissions_per_session: int = 1,
-    session_submissions_used: int = 0,
+    session_submissions_used: int | None = None,
     verify_provenance: bool = True,
 ) -> dict[str, Any]:
-    """Audit and (only with explicit `approve=True`) submit a candidate CSV to Kaggle.
+    """Audit and (only with explicit `approve=True` + SHA-256) submit a candidate CSV to Kaggle.
 
     Holds `submission.lock` across duplicate check -> quota check -> intent write -> submit.
     """
@@ -254,6 +327,12 @@ def submit_candidate(
         if not audit.valid or not audit.sha256:
             raise SubmissionError(f"Submission audit failed for {target_exp}: {audit.errors}")
 
+        if approve:
+            if not approved_sha256 or not approved_sha256.strip():
+                raise SubmissionError(
+                    "Explicit --approved-sha256 matching the audited candidate is required "
+                    "when --approve is set."
+                )
         if approved_sha256 is not None and audit.sha256 != approved_sha256.strip().lower():
             raise SubmissionError(
                 f"Approved hash mismatch: expected {approved_sha256}, actual {audit.sha256}."
@@ -282,10 +361,13 @@ def submit_candidate(
 
         if max_submissions_per_session < 1:
             raise SubmissionError("max_submissions_per_session must be >= 1.")
-        if session_submissions_used >= max_submissions_per_session:
+        ledger_used = count_ledger_submissions(paths)
+        effective_used = max(ledger_used, session_submissions_used or 0)
+        if effective_used >= max_submissions_per_session:
             raise SubmissionError(
                 f"Session submission limit reached: "
-                f"used={session_submissions_used}, limit={max_submissions_per_session}."
+                f"used={effective_used} (ledger={ledger_used}), "
+                f"limit={max_submissions_per_session}."
             )
 
         adapter = kaggle_adapter or KaggleAdapter()

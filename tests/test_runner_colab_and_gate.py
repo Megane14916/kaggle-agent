@@ -42,21 +42,30 @@ class FakeColabAdapter:
         exp_id: str,
         fold_idx: int,
         script_path: Path,
-        remote_train_csv: str,
-        remote_folds_parquet: str,
+        remote_train_csv: str | None = None,
+        remote_folds_parquet: str | None = None,
         remote_test_csv: str | None,
         spec_template: dict[str, Any],
         local_valid_pred_out: Path,
         local_test_pred_out: Path | None,
         timeout_seconds: float,
         source_bundle_path: Path | None = None,
+        local_fold_train_csv: Path | None = None,
+        local_fold_valid_features_csv: Path | None = None,
+        local_env_out: Path | None = None,
     ) -> None:
         self.fold_calls.append((session_name, fold_idx))
-        # Produce deterministic valid predictions from the local trusted folds.
-        train_df = pd.read_csv(paths_global_train[slug])
-        folds_df = pd.read_parquet(paths_global_folds[slug])
-        mask = folds_df["fold"].to_numpy() == fold_idx
-        out = train_df.loc[mask, spec_template["id_columns"]].copy()
+        # Verify validation target column is NEVER uploaded in per-fold valid_features.csv!
+        assert local_fold_train_csv is not None and local_fold_train_csv.is_file()
+        assert local_fold_valid_features_csv is not None and local_fold_valid_features_csv.is_file()
+        vdf = pd.read_csv(local_fold_valid_features_csv)
+        assert spec_template["target"] not in vdf.columns
+        if local_env_out is not None:
+            local_env_out.write_text(
+                '{"backend": "colab", "python": "3.12.0", "gpu": "T4", "packages": {}}',
+                encoding="utf-8",
+            )
+        out = vdf[spec_template["id_columns"]].copy()
         out[spec_template["prediction_column"]] = 100.0 + fold_idx
         out.to_csv(local_valid_pred_out, index=False)
 
@@ -83,6 +92,9 @@ def test_colab_backend_reuses_runtime_and_skips_reupload(
             "y": [100.0, 102.0, 101.0, 103.0, 104.0, 105.0],
         }
     ).to_csv(paths.data / "train.csv", index=False)
+    pd.DataFrame({"Id": [101, 102], "x": [7.0, 8.0]}).to_csv(
+        paths.data / "test.csv", index=False
+    )
     build_data_manifest(paths)
     create_validation_contract(
         paths,
@@ -114,6 +126,7 @@ def test_colab_backend_reuses_runtime_and_skips_reupload(
     r2 = evaluator.run_experiment(
         paths.src_dir / "baseline.py",
         gate_route_path=tmp_path / "route.json",
+        allow_duplicate=True,
     )
 
     assert r1.backend == "colab"

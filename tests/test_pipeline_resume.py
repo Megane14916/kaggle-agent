@@ -147,7 +147,7 @@ def test_kaggle_leaderboard_with_next_page_token_and_refresh(tmp_path: Path) -> 
     meta = load_competition_metadata(paths)
     assert meta.user_rank == 42
     assert meta.team_count == 500
-    assert meta.top_lb_score == "0.10000"
+    assert float(meta.top_lb_score) == 0.1
     assert meta.num_allowed_submissions_now == 7
 
 
@@ -215,6 +215,7 @@ def test_stop_and_resume_segment_uses_previous_state_without_redownload(tmp_path
             review_reserve_seconds=80,
             review_turn_seconds=45,
             use_ai_strategy=False,
+            max_segments=1,
             humanize_adapter=stub_hmz,  # type: ignore[arg-type]
         )
 

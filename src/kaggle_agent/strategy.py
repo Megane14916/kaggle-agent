@@ -113,12 +113,17 @@ def generate_strategy_plan(
     )
     agy = adapter or AntigravityAdapter()
     try:
+        call_timeout = (
+            budget.phase_timeout(90.0, stage="strategist", exploration=True, min_seconds=5.0)
+            if budget is not None
+            else 90.0
+        )
         resp = agy.run_headless(
             prompt,
             model=model,
             cwd=paths.workspace,
             json_schema=StrategyPlan.model_json_schema(),
-            timeout_seconds=90.0,
+            timeout_seconds=call_timeout,
             sandbox=True,
             profile=active_profile,
             budget=budget,
@@ -201,11 +206,18 @@ def update_knowledge_summary(
     )
     agy = adapter or AntigravityAdapter()
     try:
+        call_timeout = (
+            budget.phase_timeout(
+                90.0, stage="knowledge_summarizer", exploration=False, min_seconds=5.0
+            )
+            if budget is not None
+            else 90.0
+        )
         resp = agy.run_headless(
             prompt,
             model=model,
             cwd=paths.workspace,
-            timeout_seconds=90.0,
+            timeout_seconds=call_timeout,
             sandbox=True,
             profile=active_profile,
             budget=budget,

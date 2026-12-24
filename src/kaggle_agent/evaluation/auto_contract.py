@@ -101,12 +101,17 @@ def propose_and_create_contract(
         f"## Description\n{desc_text}\n"
     )
     agy = adapter or AntigravityAdapter()
+    call_timeout = (
+        budget.phase_timeout(90.0, stage="prepare_contract", exploration=True, min_seconds=5.0)
+        if budget is not None
+        else 90.0
+    )
     resp = agy.run_headless(
         prompt,
         model=model,
         cwd=paths.workspace,
         json_schema=ContractProposal.model_json_schema(),
-        timeout_seconds=90.0,
+        timeout_seconds=call_timeout,
         sandbox=True,
         profile=profile,
         budget=budget,

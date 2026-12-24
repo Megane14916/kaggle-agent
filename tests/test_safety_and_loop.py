@@ -270,7 +270,10 @@ def test_multifile_source_bundle_and_traversal_rejection(tmp_path: Path) -> None
         safe_extract_bundle(evil, tmp_path / "safe_dest")
 
 
-def test_nvidia_kaggle_caps_and_untrusted_provenance(tmp_path: Path) -> None:
+def test_nvidia_kaggle_caps_and_untrusted_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "stub-token")
     paths = _make_comp(tmp_path, "intel-demo")
     fake_repo = tmp_path / "nvidia-kaggle"
     scripts = fake_repo / "skills" / "nvidia-kaggle-skill" / "scripts"
@@ -290,14 +293,27 @@ def test_nvidia_kaggle_caps_and_untrusted_provenance(tmp_path: Path) -> None:
 
     def fake_runner(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, stdout="sample intel", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="sample intel finding", stderr="")
 
     adapter = NvidiaKaggleAdapter(skill_repo_path=fake_repo, runner=fake_runner)
     manifest = adapter.gather_research(paths, max_public_notebooks=3, max_discussions=7)
     assert manifest["provider"] == "nvidia-kaggle"
     assert all(item["untrusted"] is True for item in manifest["items"])
-    assert any("3" in c for c in calls if "kernel_ingest.py" in c[1])
-    assert any("7" in c for c in calls if "discussion_ingest.py" in c[1])
+    # Verified real script CLI flags: ingest uses --max-pages/--page-size, query uses --limit,
+    # writeups takes slug only (no --limit).
+    k_ingest = next(c for c in calls if "kernel_ingest.py" in c[1])
+    assert "--max-pages" in k_ingest and "--page-size" in k_ingest and "--limit" not in k_ingest
+    d_ingest = next(c for c in calls if "discussion_ingest.py" in c[1])
+    assert "--max-pages" in d_ingest and "--page-size" in d_ingest and "--limit" not in d_ingest
+    w_fetch = next(c for c in calls if "fetch_leaderboard_writeups.py" in c[1])
+    assert "--limit" not in w_fetch
+    assert any("3" in c for c in calls if "kernel_query.py" in c[1])
+    assert any("7" in c for c in calls if "discussion_query.py" in c[1])
+    # PUBLIC_INTEL.md digest is written and carries actual content + untrusted warning.
+    assert paths.public_intel_file.is_file()
+    intel_md = paths.public_intel_file.read_text(encoding="utf-8")
+    assert "sample intel finding" in intel_md
+    assert "untrusted_external_data" in intel_md
 
 
 def test_medal_thresholds_and_non_medal_competition() -> None:

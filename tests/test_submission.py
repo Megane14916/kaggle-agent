@@ -60,6 +60,10 @@ def _setup_comp_with_candidate(tmp_path: Path, slug: str = "sub-demo") -> tuple[
     )
     eval_dir = paths.sessions / "evaluations" / "exp-00001"
     eval_dir.mkdir(parents=True, exist_ok=True)
+    oof_preds = eval_dir / "oof.csv"
+    pd.DataFrame({"Id": [1, 2, 3, 4], "pred": [11.0, 19.0, 31.0, 39.0]}).to_csv(
+        oof_preds, index=False
+    )
     test_preds = eval_dir / "test_preds.csv"
     pd.DataFrame({"Id": [101, 102], "pred": [12.5, 35.0]}).to_csv(test_preds, index=False)
     atomic_write_json(
@@ -67,7 +71,10 @@ def _setup_comp_with_candidate(tmp_path: Path, slug: str = "sub-demo") -> tuple[
         {
             "experiment_id": "exp-00001",
             "validation_version": 1,
-            "files": {"test_preds.csv": sha256_file(test_preds)},
+            "files": {
+                "oof.csv": sha256_file(oof_preds),
+                "test_preds.csv": sha256_file(test_preds),
+            },
         },
     )
     MLflowTracker(paths).log_evaluation(
@@ -122,6 +129,10 @@ def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path
     assert preview["status"] == "APPROVAL_REQUIRED"
     assert preview["submitted"] is False
 
+    # Missing approved_sha256 with approve=True must be rejected (fail-closed).
+    with pytest.raises(SubmissionError, match="approved-sha256"):
+        submit_candidate(paths, approve=True)
+
     # Mismatched approved_sha256 must be rejected.
     with pytest.raises(SubmissionError, match="hash mismatch"):
         submit_candidate(paths, approve=True, approved_sha256="0" * 64)
@@ -131,6 +142,7 @@ def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path
         submit_candidate(
             paths,
             approve=True,
+            approved_sha256=audit.sha256,
             max_submissions_per_session=1,
             session_submissions_used=1,
         )
@@ -140,7 +152,12 @@ def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({}), stderr="")
 
     with pytest.raises(SubmissionError, match="could not be confirmed"):
-        submit_candidate(paths, approve=True, kaggle_adapter=KaggleAdapter(runner=unknown_quota))
+        submit_candidate(
+            paths,
+            approve=True,
+            approved_sha256=audit.sha256,
+            kaggle_adapter=KaggleAdapter(runner=unknown_quota),
+        )
 
     # Quota exhausted must fail before sending.
     def zero_quota(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
@@ -149,7 +166,12 @@ def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path
         )
 
     with pytest.raises(SubmissionError, match="exhausted"):
-        submit_candidate(paths, approve=True, kaggle_adapter=KaggleAdapter(runner=zero_quota))
+        submit_candidate(
+            paths,
+            approve=True,
+            approved_sha256=audit.sha256,
+            kaggle_adapter=KaggleAdapter(runner=zero_quota),
+        )
 
     # Approved submit succeeds and records PENDING_REQUEST -> PENDING.
     def ok_submit(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
@@ -177,6 +199,7 @@ def test_submit_requires_approval_quota_hash_session_cap_and_provenance(tmp_path
         submit_candidate(
             paths,
             approve=True,
+            approved_sha256=audit.sha256,
             message="my-sub-002",
             kaggle_adapter=KaggleAdapter(runner=ok_submit),
         )
@@ -222,6 +245,7 @@ def test_submit_rejects_tampered_artifact_or_wrong_validation_version(tmp_path: 
 
 def test_submit_network_error_marks_pending_reconcile_without_retry(tmp_path: Path) -> None:
     paths, _ = _setup_comp_with_candidate(tmp_path, "sub-neterr")
+    _, _, audit = build_submission_candidate(paths)
 
     def flaky_submit(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         if "submission-limits" in argv:
@@ -234,6 +258,7 @@ def test_submit_network_error_marks_pending_reconcile_without_retry(tmp_path: Pa
         submit_candidate(
             paths,
             approve=True,
+            approved_sha256=audit.sha256,
             message="lost-resp",
             kaggle_adapter=KaggleAdapter(runner=flaky_submit),
         )
@@ -245,6 +270,7 @@ def test_submit_network_error_marks_pending_reconcile_without_retry(tmp_path: Pa
         submit_candidate(
             paths,
             approve=True,
+            approved_sha256=audit.sha256,
             message="lost-resp",
             kaggle_adapter=KaggleAdapter(runner=flaky_submit),
         )

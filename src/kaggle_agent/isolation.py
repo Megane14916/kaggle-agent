@@ -134,6 +134,8 @@ def build_isolated_command(
     fold_spec_path: Path,
     fold_dir: Path,
     python_env_root: Path | None = None,
+    docker_image: str = "python:3.12-slim",
+    has_src_dir: bool = False,
 ) -> list[str]:
     """Wrap the fold training command with `bwrap` or `docker` when selected."""
     inner = [python_executable, str(script_path), "--fold-spec", str(fold_spec_path)]
@@ -174,7 +176,7 @@ def build_isolated_command(
         return [*cmd, "--", *inner]
 
     if plan.level == "docker":
-        return [
+        cmd = [
             "docker",
             "run",
             "--rm",
@@ -187,11 +189,24 @@ def build_isolated_command(
             f"type=bind,src={fold_dir},dst=/work",
             "-w",
             "/work",
-            "python:3.12-slim",
-            "python",
-            f"/work/{script_path.name}",
-            "--fold-spec",
-            f"/work/{fold_spec_path.name}",
+            "-e",
+            "HOME=/work/.home",
+            "-e",
+            "TMPDIR=/work/.tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
         ]
+        if has_src_dir:
+            cmd.extend(["-e", "PYTHONPATH=/work/src"])
+        cmd.extend(
+            [
+                docker_image,
+                "python",
+                f"/work/{script_path.name}",
+                "--fold-spec",
+                f"/work/{fold_spec_path.name}",
+            ]
+        )
+        return cmd
 
     return inner

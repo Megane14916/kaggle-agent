@@ -101,7 +101,12 @@ class AntigravityAdapter:
 
         if budget is not None:
             budget.reserve_agent_invocations(1, role=role)
-            timeout_seconds = min(timeout_seconds, max(1.0, budget.remaining_total_seconds))
+            timeout_seconds = budget.phase_timeout(
+                timeout_seconds,
+                stage=f"agy:{role}",
+                exploration=(role != "knowledge_summarizer"),
+                min_seconds=1.0,
+            )
 
         argv = [
             self.executable,

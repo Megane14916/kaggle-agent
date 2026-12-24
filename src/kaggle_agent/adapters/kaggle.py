@@ -165,12 +165,92 @@ class KaggleAdapter:
         rows = self._parse_json_stdout(raw, ["competitions", "submissions", slug])
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
-    def leaderboard(self, slug_or_url: str, *, page_size: int = 20) -> list[dict[str, Any]]:
+    def leaderboard(
+        self,
+        slug_or_url: str,
+        *,
+        page_size: int = 20,
+        page_token: str | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
         slug = normalize_slug(slug_or_url)
-        rows = self._run_json(
-            ["competitions", "leaderboard", slug, "--show", "--page-size", str(page_size)]
+        rows, _ = self.leaderboard_page(
+            slug, page_size=page_size, page_token=page_token, timeout=timeout
         )
-        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        return rows
+
+    def leaderboard_page(
+        self,
+        slug_or_url: str,
+        *,
+        page_size: int = 20,
+        page_token: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Fetch one leaderboard page and return `(rows, next_page_token)`."""
+        slug = normalize_slug(slug_or_url)
+        args = [
+            "competitions",
+            "leaderboard",
+            slug,
+            "--show",
+            "--page-size",
+            str(min(200, max(1, page_size))),
+        ]
+        if page_token:
+            args.extend(["--page-token", page_token])
+        proc = self._run([*args, "--format", "json"], timeout=timeout)
+        raw = proc.stdout or ""
+        next_token: str | None = None
+        for line in raw.splitlines()[:3]:
+            stripped = line.strip()
+            if stripped.lower().startswith("next page token ="):
+                tok = stripped.split("=", 1)[1].strip()
+                if tok:
+                    next_token = tok
+                break
+        parsed = self._parse_json_stdout(raw, args)
+        rows = [row for row in parsed if isinstance(row, dict)] if isinstance(parsed, list) else []
+        return rows, next_token
+
+    def leaderboard_scores_at_ranks(
+        self,
+        slug_or_url: str,
+        target_ranks: dict[str, int],
+        *,
+        max_pages: int = 10,
+        timeout: float | None = None,
+    ) -> tuple[float | None, dict[str, float]]:
+        """Fetch top-1 score and provisional medal cutoff scores using bounded paging."""
+        wanted = {k: v for k, v in target_ranks.items() if v is not None and v >= 1}
+        if not wanted:
+            rows = self.leaderboard(slug_or_url, page_size=20, timeout=timeout)
+            top = _safe_float(rows[0].get("score")) if rows else None
+            return top, {}
+
+        max_rank = max(wanted.values())
+        collected: list[dict[str, Any]] = []
+        token: str | None = None
+        for _ in range(max_pages):
+            rows, next_token = self.leaderboard_page(
+                slug_or_url, page_size=200, page_token=token, timeout=timeout
+            )
+            if not rows:
+                break
+            collected.extend(rows)
+            if len(collected) >= max_rank or not next_token:
+                break
+            token = next_token
+
+        top_score = _safe_float(collected[0].get("score")) if collected else None
+        medal_scores: dict[str, float] = {}
+        for name, rank in wanted.items():
+            idx = rank - 1
+            if 0 <= idx < len(collected):
+                val = _safe_float(collected[idx].get("score"))
+                if val is not None:
+                    medal_scores[name] = val
+        return top_score, medal_scores
 
     def topics(self, slug_or_url: str, *, page_size: int = 20) -> list[dict[str, Any]]:
         slug = normalize_slug(slug_or_url)
@@ -189,3 +269,12 @@ class KaggleAdapter:
             timeout=120.0,
         )
         return (proc.stdout or proc.stderr or "").strip()
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None

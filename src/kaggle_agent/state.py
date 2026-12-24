@@ -270,6 +270,14 @@ class CompetitionPaths:
         return self.state / "active_process.json"
 
     @property
+    def stop_request_file(self) -> Path:
+        return self.state / "stop_request.json"
+
+    @property
+    def public_intel_file(self) -> Path:
+        return self.research_dir / "PUBLIC_INTEL.md"
+
+    @property
     def lock_file(self) -> Path:
         """Per-evaluation lock (separate from outer run_lock_file to avoid deadlocks)."""
         return self.state / "eval.lock"
@@ -326,6 +334,7 @@ class CompetitionMetadata(BaseModel):
     pages: list[str] = Field(default_factory=list)
     fetched_at: str = Field(default_factory=utc_now_iso)
     last_refreshed_at: str | None = None
+    field_status: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class PipelineState(BaseModel):
@@ -426,3 +435,53 @@ def submission_lock(paths: CompetitionPaths) -> Iterator[ProcessLock]:
     lock = ProcessLock(paths.submission_lock_file)
     with lock:
         yield lock
+
+
+def request_stop(
+    paths: CompetitionPaths,
+    *,
+    reason: str = "user_requested",
+) -> dict[str, Any]:
+    """Persist a pipeline-wide stop request checked before every stage and turn."""
+    payload = {"requested_at": utc_now_iso(), "reason": reason}
+    atomic_write_json(paths.stop_request_file, payload)
+    record_event(paths, "pipeline.stop_requested", details=payload)
+    return payload
+
+
+def read_stop_request(paths: CompetitionPaths) -> dict[str, Any] | None:
+    if not paths.stop_request_file.is_file():
+        return None
+    try:
+        data = read_json(paths.stop_request_file)
+        return data if isinstance(data, dict) else {"reason": "stop_requested"}
+    except (OSError, ValueError):
+        return {"reason": "stop_requested"}
+
+
+def is_stop_requested(paths: CompetitionPaths) -> bool:
+    return paths.stop_request_file.is_file()
+
+
+def clear_stop_request(paths: CompetitionPaths) -> None:
+    """Clear any stale stop request when starting a brand new user-initiated run/resume."""
+    paths.stop_request_file.unlink(missing_ok=True)
+
+
+def get_process_start_time(pid: int) -> str | None:
+    """Return an OS process start-time token to guard against PID reuse."""
+    if pid <= 0:
+        return None
+    if os.name == "posix":
+        stat_path = Path(f"/proc/{pid}/stat")
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) > 19:
+                    # Field 22 (index 19 after comm) is starttime in clock ticks since boot.
+                    return f"linux:{fields[19]}"
+        except OSError:
+            return None
+    return None

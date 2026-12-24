@@ -29,6 +29,7 @@ class LoggedRun:
     has_test_preds: bool = False
     hypothesis: str | None = None
     change_summary: str | None = None
+    fingerprint: str | None = None
 
 
 class MLflowTracker:
@@ -155,6 +156,7 @@ class MLflowTracker:
                     has_test_preds=has_test,
                     hypothesis=tags.get("kaggle_agent.hypothesis"),
                     change_summary=tags.get("kaggle_agent.change_summary"),
+                    fingerprint=tags.get("kaggle_agent.fingerprint"),
                 )
             )
         if direction is not None:
@@ -176,6 +178,50 @@ class MLflowTracker:
             max_results=5,
         )
         return runs[0].info.run_id if runs else None
+
+    def find_committed_by_fingerprint(
+        self,
+        fingerprint: str,
+        *,
+        validation_version: int | None = None,
+    ) -> LoggedRun | None:
+        """Find a finished MLflow run sharing the exact experiment fingerprint."""
+        if not _EXP_ID_RE.match(fingerprint):
+            raise ValueError(f"Unsafe fingerprint for filter query: {fingerprint!r}")
+        runs = self._client.search_runs(
+            experiment_ids=[self._mlflow_exp_id],
+            filter_string=(
+                "attributes.status = 'FINISHED' AND "
+                f"tags.`kaggle_agent.fingerprint` = '{fingerprint}'"
+            ),
+            max_results=5,
+        )
+        for run in runs:
+            tags = run.data.tags
+            metrics = run.data.metrics
+            if "cv_score" not in metrics:
+                continue
+            raw_ver = tags.get("kaggle_agent.validation_version")
+            parsed_ver = int(raw_ver) if raw_ver and raw_ver.isdigit() else None
+            if validation_version is not None and parsed_ver != validation_version:
+                continue
+            exp_id = tags.get("kaggle_agent.experiment_id", run.info.run_name or "")
+            return LoggedRun(
+                run_id=run.info.run_id,
+                experiment_id=exp_id,
+                status=tags.get("kaggle_agent.status", run.info.status),
+                score=float(metrics["cv_score"]),
+                metric=tags.get("kaggle_agent.metric", "unknown"),
+                direction=tags.get("kaggle_agent.direction", "minimize"),
+                git_commit=tags.get("kaggle_agent.git_commit"),
+                duration_seconds=metrics.get("duration_seconds"),
+                validation_version=parsed_ver,
+                has_test_preds=tags.get("kaggle_agent.has_test_preds") == "true",
+                hypothesis=tags.get("kaggle_agent.hypothesis"),
+                change_summary=tags.get("kaggle_agent.change_summary"),
+                fingerprint=tags.get("kaggle_agent.fingerprint"),
+            )
+        return None
 
     @staticmethod
     def mlflow_version() -> str:
