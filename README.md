@@ -1,0 +1,142 @@
+# kaggle-agent
+
+Kaggle コンペティションの調査・戦略立案・実験探索・評価・永続化・提出候補生成を自律的に行うローカル CLI プロジェクトです。詳細な設計方針は [docs/kaggle-agent-design.md](docs/kaggle-agent-design.md) を参照してください。
+
+## Phase 0 技術検証結果（2026-12-24）
+
+Phase 0 の互換性検証を完了しました。以下は実機で確認したバージョン・ライセンス・動作確認コマンド・制約です。
+
+### 1. 実行環境（確認済み）
+
+- ホスト OS: Windows 11 + WSL2 (`Ubuntu`)
+- WSL2 主要ツール（`~/.local/bin` 配下）:
+  - `agy`: `1.6.4`（ログイン済み / Google AI Pro 利用枠を確認）
+  - `codex`: `codex-cli 0.169.0`（未検証・参考）
+  - `colab`: `google-colab-cli v0.8.0`（ADC 認証済み、PyPI 最新 `0.8.1`）
+  - `uv`: `0.13.8`
+  - `python3`: `3.12.3`（uv 管理で `3.12.16` および `hmz` 用 `3.15.2` を確認）
+  - `git`: `2.43.0`
+- 注意: WSL2 の非対話シェル (`bash -lc`) ではデフォルトの `PATH` に `~/.local/bin` が含まれていないため、実行時に `export PATH="$HOME/.local/bin:$PATH"` が必要です。
+- **未設定（Phase 1 開始前に必要）**: `kaggle` CLI は未インストール、Kaggle 認証情報（`~/.kaggle` / `KAGGLE_API_TOKEN`）は WSL2・Windows ともに未設定です。
+
+### 2. OSS リポジトリ・ライセンス・固定バージョン
+
+| リポジトリ / パッケージ | ライセンス | 確認済みバージョン / SHA（2026-12-24） | 状態・備考 |
+|---|---|---|---|
+| `NVIDIA/nvidia-kaggle` | `MIT`（`LICENSE` 確認済み） | `main` @ `2b78cf29f5f3` (2026-08-04) | `skills/nvidia-kaggle-skill/` が Agent Skills 形式（`.agents/skills` 対応）。API 利用時は `KAGGLE_API_TOKEN` が必須 |
+| `Kaggle/kaggle-api` | `Apache-2.0` | `v2.2.6` @ `52b3af22bbfe` / PyPI `kaggle==2.2.6` (`>=3.11`) | 公式 CLI/API |
+| `humanfia/humanize` (`hmz`) | `Apache-2.0` | `v0.4.5` @ `bcb65e8ee5cd` / PyPI `hmz==0.4.5` (`>=3.13`) | 組み込み `agy` harness driver を確認済み。**Python `>=3.13` 必須** |
+| `humanfia/hma` | `Apache-2.0 AND MIT` | `main` @ `f06010c36e57` (2026-12-06) | 論文再現用リポジトリ |
+| `humanfia/flame-chase` | `Apache-2.0` | `main` @ `37ba49f02579` (2026-12-24) | 現行の fixed-k フロー提供元（`flame_chase:flame_chase`） |
+| `googlecolab/google-colab-cli` | `Apache-2.0` | `main` @ `8ba63ff1702d` / WSL2 `0.8.0` (PyPI `0.8.1`, `>=3.12`) | CPU スモークテスト成功 |
+| `edc3000/kaggle-autopilot` | **未確認（`LICENSE` 欠落）** | `main` @ `5b3938098b29` (2026-08-26) | README は MIT バッジと `./LICENSE` を参照しているが実ファイルは 404。下記「制約・注意点」を参照 |
+| `mlflow/mlflow` | `Apache-2.0` | `v3.19.0` @ `595dc5086626` / PyPI `mlflow==3.19.0` (`>=3.11`) | 実験管理の正本 |
+| `Jun-Morita/kaggle-agent-template` | `MIT` | `main` @ `3883e43141d1` (2026-12-18) | 参考リポジトリ |
+| `haukesteffen/AgenticML` | `NONE`（ライセンスなし） | `main` @ `3dbea750577b` (2026-05-01) | 参考リポジトリ（コード転用不可） |
+
+### 3. 各項目の動作確認結果
+
+#### (1) `agy` headless 軽量モデル実行 — PASS
+
+設計書候補の `Gemini 3.7 Flash (Low)` は Enterprise 限定であり、実機の `agy models` には含まれていませんでした。実機で利用可能かつ公式ドキュメント上で軽量・全プラン対応の `gemini-4-hydrogen-low` / `gemini-helium-low` を確認しました。
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+agy models
+agy --model gemini-4-hydrogen-low -p "Reply with OK only." --output-format json --print-timeout 60s --sandbox
+```
+
+実測結果: `status: "SUCCESS"`、`response: "OK\n"`、`duration_seconds: 1.90`（`usage.total_tokens: 13070`）。
+
+#### (2) Humanize (`hmz 0.4.5`) + `flame-chase` fixed-k 交代 — PASS
+
+設計書記載の `humanfia/flows` の `flame_chasoid:fixed_interrupt` は、現行では別リポジトリ [`humanfia/flame-chase`](https://github.com/humanfia/flame-chase) の `flame_chase:flame_chase`（`interrupt_mode="fixed_k"`）に統合されています。
+
+`hmz` 組み込みの `agy` ドライバ（`packages/hmz-daemon/src/hmz/harnessdrivers/builtin/agy/`）をソース確認した結果:
+- 常に `--model <config.model>` を明示渡しし、暗黙モデルフォールバックなし。
+- モデル名に推論レベル（`-low` 等）が含まれる場合は `--effort` を重複付与しない（`agy` 側は重複時に拒否する仕様）。そのため **`agy/<model-slug>:auto`** を指定する。
+- `flame_chase` の `interrupt_mode="fixed_k"` では追加の内部エージェント（cleaner 等）は起動せず、探索・レビューとも `first_chaser` / `second_chaser`（最大 5 roles）のみを使用する。
+
+検証条件（§16.1 遵守）:
+- `first_chaser=agy/gemini-4-hydrogen-low:auto`
+- `second_chaser=agy/gemini-helium-low:auto`
+- `max_valid_submissions_per_session=1`（`fixed-k=1`）
+- `active_time_limit_seconds=180`、`review_reserve_seconds=80`、`review_turn_seconds=45`、`finalize_reserve_seconds=10`、`cleanup_reserve_seconds=15`、`rest_seconds=60`、`poll_seconds=0.5`、`budget.duration=240s`
+- ローカルのダミー native evaluator を `PYTHONPATH=<flame-chase> python3 -m _fixed_interrupt.evaluator` で起動し、`hmz exec -f <flame-chase>:flame_chase ...` を実行。
+
+実測結果（`hmz exec` 終了コード `0`）:
+- Turn 0: `first_chaser`（`gemini-4-hydrogen-low`、session `cd6d525b`）が `sub-0001` を提出 → `accepted=1` で `reason: "submission_cap"` により強制中断・クローズ。
+- Turn 1: `second_chaser`（`gemini-helium-low`、session `6f09f28b`）が新規セッションで開始し、`NOTES.md` を引き継いで `sub-0002` を提出 → `accepted=1` で `reason: "submission_cap"` により強制中断・クローズ。
+- Review: `first_chaser`（`gemini-4-hydrogen-low`、session `d7e148d9`）が新規セッションで `ballot.json` を確認し自然終了（`reason: "natural_exit"`、`review_noop`）。
+- `result.json`: `status: "complete"`, `accepted: 2`, `turns: 2`, `selected_submission_id: "sub-0002"`。
+- 補足: ターン終了時に `hmz_exec.stderr` へ `error: interrupted` が 2 回出力されるが、fixed-k の強制中断による正常な挙動。
+
+##### 評価ゲート（`_fixed_interrupt`）の仕様確認
+- 制御プレーン（`X-Control-Key` ヘッダ必須、32 文字以上）:
+  - `POST /turn/open` (`id`, `limit`, `deadline_epoch`) → `token` 発行
+  - `POST /turn/status` → `accepted`, `limit`, `closed`, `exhausted`, `selection`, `last_submission_id`
+  - `POST /turn/close` (`id`) → `closed: true`, `end_sequence` 確定
+  - `POST /turn/finalize` (`submission_id`) → 最終ターン終了後に既存受理済み候補を台帳末尾へ再記録（重複禁止ガードをこの経路のみバイパス）
+- エージェントプレーン（`X-Turn-Token` ヘッダ必須、`submit.py` が `.fixed-interrupt/route.json` から読む）:
+  - `POST /validate`, `POST /submit`（blind フィードバック、`GET /scores` は `403 scores_withheld`）
+  - `GET /session/status`（`accepted`, `closed`, `exhausted` のみ公開。`limit` / `selection` は非公開）
+- 再開可否: `interrupt_mode="fixed_k"` は評価台帳整合性のため **`--resume` を意図的に拒否**（`FlowException("fixed_interrupt is not resumable")`）。
+- `cleanup_turns > 0` との併用不可、`second_chaser` 必須。
+
+#### (3) Google Colab CLI CPU スモークテスト — PASS
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+colab --auth=adc usage
+colab --auth=adc new -s phase0-cpu-smoke
+colab --auth=adc status -s phase0-cpu-smoke
+colab --auth=adc upload -s phase0-cpu-smoke ./input.txt /content/input.txt
+colab --auth=adc exec -s phase0-cpu-smoke -f ./smoke.py
+colab --auth=adc download -s phase0-cpu-smoke /content/output.txt ./output.txt
+colab --auth=adc stop -s phase0-cpu-smoke
+colab --auth=adc sessions
+```
+
+実測結果: CPU ランタイム（Python `3.13.18`）の確保 → ファイルアップロード → 実行（`remote_ok|3.13.18|hello-from-wsl`）→ ダウンロード → 停止（`Session terminated.`）まで成功。終了後の `Active assignments: 0` / `Usage rate: 0.00/hr` / `Current balance: 200.00 compute units` を確認済み（GPU は未実行）。
+
+#### (4) NVIDIA Kaggle Skill と Kaggle Autopilot — 確認済み（一部注意）
+
+- `NVIDIA/nvidia-kaggle` (`MIT`): `skills/nvidia-kaggle-skill/SKILL.md` は Antigravity が標準対応する `.agents/skills` 形式。`scripts/` は `kaggle` / `kagglesdk` 等を利用し `KAGGLE_API_TOKEN` を必須とする。`KAGGLE_API_TOKEN` 未設定のため実 API 呼び出しは Phase 1 に持ち越し。
+- `edc3000/kaggle-autopilot`: `scripts/` の 3 本（`init_competition.py`, `audit_submission.py`, `quota_status.py`）はいずれも Python 標準ライブラリのみで外部依存ゼロだが、**リポジトリに `LICENSE` ファイルが存在しない**ため、ライセンス表記不整合が解消されるまでコードの直接取り込みは保留し、設計参考・独自実装とする。
+
+### 4. Phase 0 で判明した制約・注意点・ブロッカー
+
+1. **Kaggle 認証未設定（Phase 1 のブロッカー）**: WSL2 / Windows ともに `kaggle` CLI 未導入、`KAGGLE_API_TOKEN` / `~/.kaggle` 未設定。ユーザー側での認証設定と対象コンペ規約への同意が必要。
+2. **`agy` モデル名の乖離**: `Gemini 3.7 Flash (Low)` は Enterprise 限定で非対応。`test` プロファイルでは `gemini-4-hydrogen-low` / `gemini-helium-low` を使用する。
+3. **`hmz` の `agy` モデル指定**: 推論レベル内包型 slug では `:auto` が必須（例: `agy/gemini-4-hydrogen-low:auto`）。また `hmz flows backends` では `agy` のモデル一覧が `No models listed` と表示されるが、明示指定すれば動作する。
+4. **独自 evaluator (`base.State`) のロック要件**: `flame-chase` の `_fixed_interrupt/evaluator.py` へ接続する `base.State` は `submit()` → `_score()` → `validate()` で `self.lock` に再入するため、`threading.Lock()` ではなく **`threading.RLock()`** が必須。
+5. **`hmz` 実行時の `--dangerously-skip-permissions`**: `hmz` の `agy_agent.py` は `config.fence is not None` の場合に同フラグを付与する。評価器・制御キー・台帳・候補ディレクトリは必ずワークスペース外へ分離する。
+6. **`colab` CLI の認証フラグとバージョン表示**: デフォルト `--auth` は `oauth2` のため、WSL2 の ADC を使う場合は常に `colab --auth=adc <subcommand>` を指定する。バージョン確認は `colab --version` ではなく `colab version`。
+7. **`kaggle-autopilot` の `LICENSE` 欠落**: 直接転用は保留する。
+8. **AI テスト予算消費実績（§16.1）**: Phase 0 全体の `agy` 起動回数は計 **5 / 6 回**（直接 headless テスト 1 回 + `RLock` デッドロックで失敗した初回 smoke 1 回 + 成功した `fixed-k=1` smoke 3 回）。利用枠残量は Gemini Weekly `85%` / 5-Hour `95%`（開始前 Weekly `85%` / 5-Hour `99%`）。
+
+### 5. 確認済み最小コマンド集
+
+```bash
+# WSL2 での基本確認
+export PATH="$HOME/.local/bin:$PATH"
+agy --version && agy models && agy usage
+colab --auth=adc version && colab --auth=adc usage && colab --auth=adc sessions
+uvx --python '>=3.13' hmz --version
+uvx --python '>=3.13' hmz harness-drivers list
+
+# flame-chase の事前チェック（LLM 非起動）
+uvx --python '>=3.13' hmz flows check /path/to/flame-chase:flame_chase \
+  -w /path/to/workspace \
+  -a first_chaser=agy/gemini-4-hydrogen-low:auto \
+  -a second_chaser=agy/gemini-helium-low:auto \
+  -p interrupt_mode=fixed_k \
+  -p gate_config=/path/to/trusted/gate.json \
+  -p budget.duration=240s \
+  --backup none --json
+```
+
+## 次のステップ（Phase 1）
+
+- ユーザー側で Kaggle 認証（`KAGGLE_API_TOKEN` 等）を WSL2 に設定する。
+- `pyproject.toml` / `config.toml` / `src/kaggle_agent/` を作成し、コンペ初期化・固定 CV 契約・ローカル評価・MLflow 記録・状態ファイル・ユニットテストを実装する。
