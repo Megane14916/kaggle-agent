@@ -27,6 +27,13 @@ from kaggle_agent.evaluation.gate import (
 )
 from kaggle_agent.evaluation.metrics import TaskType
 from kaggle_agent.evaluation.runner import LocalEvaluator
+from kaggle_agent.memory import refresh_status_md
+from kaggle_agent.pipeline import (
+    reconcile_competition_state,
+    refresh_competition_status,
+    run_resume_segment,
+    stop_competition,
+)
 from kaggle_agent.prepare import (
     CompetitionAlreadyInitializedError,
     ContractOptions,
@@ -40,6 +47,7 @@ from kaggle_agent.state import (
     record_event,
     save_pipeline_state,
 )
+from kaggle_agent.strategy import generate_strategy_plan
 
 app = typer.Typer(
     name="kaggle-agent",
@@ -366,9 +374,7 @@ def cmd_explore(
             "This command runs CV, records the result in MLflow, and submits the validated OOF "
             "to the blind evaluator gate. Only valid, non-duplicate experiments count."
         )
-        prompt = (
-            task_prompt.replace("{eval_cmd}", eval_cmd) if task_prompt else default_prompt
-        )
+        prompt = task_prompt.replace("{eval_cmd}", eval_cmd) if task_prompt else default_prompt
         adapter = HumanizeAdapter(flame_chase_path=fc_path, uvx_executable=cfg.hma.hmz_executable)
         with GateServer(flame_chase_path=fc_path, gate_paths=gate_paths, port=port):
             result = adapter.run_fixed_k(
@@ -416,6 +422,9 @@ def cmd_explore(
 @app.command("status")
 def cmd_status(
     slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Refresh public rank, leaderboard, and quota.")
+    ] = False,
     config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
 ) -> None:
     """Show local competition state without invoking any AI model."""
@@ -423,6 +432,13 @@ def cmd_status(
     if not paths.pipeline_file.is_file():
         typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
         raise typer.Exit(code=1)
+
+    refresh_warnings: list[str] = []
+    if refresh:
+        refreshed = refresh_competition_status(paths)
+        refresh_warnings = list(refreshed.get("warnings", []))
+    else:
+        refresh_status_md(paths)
 
     state = load_pipeline_state(paths)
     meta = load_competition_metadata(paths)
@@ -435,6 +451,9 @@ def cmd_status(
         "best_metric": state.best_metric,
         "best_direction": state.best_direction,
         "next_experiment_seq": state.next_experiment_seq,
+        "owned_colab_session": state.owned_colab_session,
+        "last_stop_reason": state.last_stop_reason,
+        "last_checkpoint_at": state.last_checkpoint_at,
         "experiment_counts": {
             "total": len(statuses),
             "committed": sum(1 for s in statuses.values() if s == "COMMITTED"),
@@ -444,9 +463,198 @@ def cmd_status(
         "deadline": meta.deadline,
         "team_count": meta.team_count,
         "user_rank": meta.user_rank,
+        "top_lb_score": meta.top_lb_score,
+        "num_allowed_submissions_now": meta.num_allowed_submissions_now,
+        "last_refreshed_at": meta.last_refreshed_at,
         "validation_contract_ready": paths.validation_file.is_file(),
+        "refresh_warnings": refresh_warnings,
     }
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+@app.command("plan")
+def cmd_plan(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    profile: Annotated[
+        Literal["test", "prod"], typer.Option("--profile", help="Model budget profile.")
+    ] = "test",
+    max_segment_minutes: Annotated[
+        int, typer.Option("--max-segment-minutes", min=1, help="Max segment minutes.")
+    ] = 60,
+    no_ai: Annotated[
+        bool, typer.Option("--no-ai", help="Use last safe plan without invoking agy.")
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Update STRATEGY.md and state/latest_plan.json using Strategist."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if not paths.pipeline_file.is_file():
+        typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
+        raise typer.Exit(code=1)
+
+    plan, used_ai = generate_strategy_plan(
+        paths,
+        model=cfg.profiles.test.agy_model,
+        max_segment_minutes=max_segment_minutes,
+        test_profile=cfg.profiles.test if profile == "test" else None,
+        use_ai=not no_ai,
+    )
+    typer.echo(
+        json.dumps(
+            {"used_ai": used_ai, "plan": plan.model_dump(mode="json")},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@app.command("reconcile")
+def cmd_reconcile(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    skip_colab: Annotated[
+        bool, typer.Option("--skip-colab", help="Skip checking/stopping orphaned Colab VMs.")
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Reconcile events log against MLflow, verify hashes, and clean owned orphan VMs."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if not paths.pipeline_file.is_file():
+        typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
+        raise typer.Exit(code=1)
+    adapter = (
+        None
+        if skip_colab
+        else ColabAdapter(executable=cfg.compute.colab_executable, auth=cfg.compute.colab_auth)
+    )
+    report = reconcile_competition_state(paths, colab_adapter=adapter)
+    typer.echo(
+        json.dumps(
+            {
+                "repaired_committed": report.repaired_committed,
+                "marked_interrupted": report.marked_interrupted,
+                "stopped_orphan_colab": report.stopped_orphan_colab,
+                "contract_verified": report.contract_verified,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@app.command("stop")
+def cmd_stop(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    reason: Annotated[str, typer.Option("--reason", help="Stop reason note.")] = "user_requested",
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Safely stop owned Colab runtime, checkpoint notes, and mark competition PAUSED."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    if not paths.pipeline_file.is_file():
+        typer.echo(f"Competition {paths.slug!r} is not initialized.", err=True)
+        raise typer.Exit(code=1)
+    adapter = ColabAdapter(executable=cfg.compute.colab_executable, auth=cfg.compute.colab_auth)
+    stopped = stop_competition(paths, colab_adapter=adapter, reason=reason)
+    typer.echo(
+        json.dumps(
+            {"slug": paths.slug, "phase": "PAUSED", "stopped_colab_session": stopped},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+@app.command("resume")
+def cmd_resume(
+    slug_or_url: Annotated[str, typer.Argument(help="Kaggle competition slug or URL.")],
+    flame_chase_path: Annotated[
+        Path | None,
+        typer.Option("--flame-chase", help="Path to local humanfia/flame-chase checkout."),
+    ] = None,
+    profile: Annotated[
+        Literal["test", "prod"], typer.Option("--profile", help="Model budget profile.")
+    ] = "test",
+    compute: Annotated[
+        Literal["local", "cpu", "colab"],
+        typer.Option("--compute", help="Execution backend: local, cpu, or colab (GPU)."),
+    ] = "cpu",
+    gpu: Annotated[
+        str | None, typer.Option("--gpu", help="Explicit Colab GPU (e.g. L4, T4).")
+    ] = None,
+    k: Annotated[
+        int | None, typer.Option("--k", min=1, help="Accepted experiments per HMA turn.")
+    ] = None,
+    duration_seconds: Annotated[
+        int, typer.Option("--duration-seconds", min=120, help="Total wall-clock seconds.")
+    ] = 300,
+    review_reserve_seconds: Annotated[int, typer.Option("--review-reserve-seconds", min=30)] = 90,
+    review_turn_seconds: Annotated[int, typer.Option("--review-turn-seconds", min=10)] = 45,
+    rest_seconds: Annotated[float, typer.Option("--rest-seconds", min=0, max=60)] = 1.0,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Refresh Kaggle metadata/quota/LB before resuming.")
+    ] = False,
+    no_ai_strategy: Annotated[
+        bool, typer.Option("--no-ai-strategy", help="Skip headless agy calls for plan/knowledge.")
+    ] = False,
+    task_prompt: Annotated[
+        str | None, typer.Option("--task", help="Override task prompt sent to HMA chasers.")
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config", help="Path to config.toml.")] = None,
+) -> None:
+    """Reconcile saved competition state, update strategy, and start a fresh HMA segment."""
+    cfg = load_config(config)
+    paths = CompetitionPaths.for_slug(cfg.resolve_competitions_dir(), slug_or_url)
+    fc_path = flame_chase_path or cfg.hma.flame_chase_path
+    if fc_path is None:
+        typer.echo("Error: --flame-chase path (or [hma].flame_chase_path) is required.", err=True)
+        raise typer.Exit(code=2)
+    ka_exe = Path(sys.executable).parent / "kaggle-agent"
+    ka_cmd = str(ka_exe) if ka_exe.is_file() else "kaggle-agent"
+
+    summary = run_resume_segment(
+        paths,
+        cfg=cfg,
+        flame_chase_path=fc_path,
+        eval_cmd_executable=ka_cmd,
+        config_path=config,
+        profile=profile,
+        compute=compute,
+        gpu=gpu,
+        k=k,
+        duration_seconds=duration_seconds,
+        review_reserve_seconds=review_reserve_seconds,
+        review_turn_seconds=review_turn_seconds,
+        rest_seconds=rest_seconds,
+        refresh=refresh,
+        use_ai_strategy=not no_ai_strategy,
+        task_prompt=task_prompt,
+    )
+    typer.echo(
+        json.dumps(
+            {
+                "session_id": summary.session_id,
+                "colab_session": summary.colab_session,
+                "reconciliation": {
+                    "repaired_committed": summary.reconciliation.repaired_committed,
+                    "marked_interrupted": summary.reconciliation.marked_interrupted,
+                    "stopped_orphan_colab": summary.reconciliation.stopped_orphan_colab,
+                    "contract_verified": summary.reconciliation.contract_verified,
+                },
+                "strategy_objective": summary.strategy_objective,
+                "strategy_used_ai": summary.strategy_used_ai,
+                "knowledge_updated": summary.knowledge_updated,
+                "hma_status": summary.hma_result.status,
+                "accepted": summary.hma_result.accepted,
+                "turns": summary.hma_result.turns,
+                "models_seen": summary.hma_result.models_seen,
+                "sessions_seen": summary.hma_result.sessions_seen,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 @app.command("experiments")

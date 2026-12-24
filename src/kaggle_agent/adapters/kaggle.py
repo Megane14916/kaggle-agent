@@ -62,17 +62,30 @@ class KaggleAdapter:
             )
         return proc
 
+    def _parse_json_stdout(self, raw: str, args: list[str]) -> Any:
+        text = raw.strip()
+        if not text:
+            return []
+        # Kaggle CLI 2.2.6 may emit a header line such as "Next Page Token = ..." before JSON.
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            idx_candidates = [i for i in (text.find("["), text.find("{")) if i != -1]
+            if idx_candidates:
+                sliced = text[min(idx_candidates) :]
+                try:
+                    return json.loads(sliced)
+                except json.JSONDecodeError as exc:
+                    raise KaggleCliError(
+                        f"Could not parse JSON from Kaggle CLI output for {args!r}: {exc}"
+                    ) from exc
+            raise KaggleCliError(
+                f"Could not parse JSON from Kaggle CLI output for {args!r}: {text[:200]!r}"
+            ) from None
+
     def _run_json(self, args: list[str]) -> Any:
         proc = self._run([*args, "--format", "json"])
-        raw = proc.stdout.strip()
-        if not raw:
-            return []
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise KaggleCliError(
-                f"Could not parse JSON from Kaggle CLI output for {args!r}: {exc}"
-            ) from exc
+        return self._parse_json_stdout(proc.stdout, args)
 
     def find_competition(self, slug_or_url: str) -> dict[str, Any] | None:
         slug = normalize_slug(slug_or_url)
@@ -145,5 +158,16 @@ class KaggleAdapter:
 
     def submissions(self, slug_or_url: str) -> list[dict[str, Any]]:
         slug = normalize_slug(slug_or_url)
-        rows = self._run_json(["competitions", "submissions", slug])
+        proc = self._run(["competitions", "submissions", slug, "--format", "json"])
+        raw = proc.stdout.strip()
+        if not raw or "no submissions found" in raw.lower():
+            return []
+        rows = self._parse_json_stdout(raw, ["competitions", "submissions", slug])
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    def leaderboard(self, slug_or_url: str, *, page_size: int = 20) -> list[dict[str, Any]]:
+        slug = normalize_slug(slug_or_url)
+        rows = self._run_json(
+            ["competitions", "leaderboard", slug, "--show", "--page-size", str(page_size)]
+        )
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []

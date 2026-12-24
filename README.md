@@ -155,10 +155,20 @@ uv run --no-sync kaggle-agent contract <slug> \
 # ローカル CPU での fold 別評価と MLflow 記録
 uv run --no-sync kaggle-agent evaluate <slug> --script competitions/<slug>/workspace/src/baseline.py
 
-# ローカル状態・上位実験・Colab 残高の確認（AI 非起動）
+# ローカル状態・外部状況更新・上位実験・Colab 残高の確認
 uv run --no-sync kaggle-agent status <slug>
+uv run --no-sync kaggle-agent status <slug> --refresh
 uv run --no-sync kaggle-agent experiments <slug> --top 10
 uv run --no-sync kaggle-agent colab-status
+
+# 戦略計画の更新（agy headless + JSON Schema 検証）、整合性修復、安全停止、再開
+uv run --no-sync kaggle-agent plan <slug> --profile test --max-segment-minutes 10
+uv run --no-sync kaggle-agent reconcile <slug>
+uv run --no-sync kaggle-agent stop <slug> --reason user_pause
+uv run --no-sync kaggle-agent resume <slug> \
+  --profile test --compute cpu --k 1 --refresh \
+  --flame-chase /path/to/flame-chase \
+  --duration-seconds 300 --review-reserve-seconds 90 --review-turn-seconds 45
 
 # Colab 1 ランタイム再利用 + HMA (flame-chase fixed_k) 探索実行
 uv run --no-sync kaggle-agent explore <slug> \
@@ -181,6 +191,12 @@ uv run --no-sync kaggle-agent explore <slug> \
 - Turn 1 (`gemini-helium-low`, 新規セッション): `exp-00002`（`rmse_log_price: 0.151532`, `uploaded=false`, `sub-00002`）→ `submission_cap` で強制中断
 - Review (`gemini-4-hydrogen-low`, 新規セッション) → `status: "complete"`, `accepted: 2`, `turns: 2`, `selected_submission_id: "sub-00002"`, MLflow 2 件 `COMMITTED`
 
+### 再開・戦略・長期記憶の検証実績（`house-prices-advanced-regression-techniques`）
+
+- `status --refresh`: 実 Kaggle CLI 2.2.6 から `team_count: 4324`, `top_lb_score: "0.00000"`, `num_allowed_submissions_now: 10` を取得（`Next Page Token` ヘッダ行・`No submissions found` を正常処理、`refresh_warnings: []`）。
+- `plan --profile test`: 実 `agy`（`gemini-4-hydrogen-low`, `--sandbox`, `--json-schema`）から `evidence_refs: ["exp-00001"]` を含む構造化戦略計画を取得し `STRATEGY.md` / `state/latest_plan.json` を更新。
+- `stop` → `resume`: `PAUSED` チェックポイント（Git `ff76cd7`）後に新規 HMA `fixed_k` 区間（`hma-2e3318da`）を開始し、`exp-00001` を重複実行せず `exp-00002`（`rmse_log_price: 0.151444`, MLflow `COMMITTED`, `git_commit: ff76cd7...`）へ継続、終了後 `PAUSED` チェックポイント（Git `3b6d4f6`）を保存。
+
 ## 次のステップ
 
-- 戦略更新（Strategist）、長期記憶（KNOWLEDGE / STRATEGY / HANDOFF 自動更新）、チェックポイントと中断・再開（`resume`）の実装。
+- 提出候補選定・重複防止・承認付き提出・提出履歴照合、`report` / `doctor` コマンド、異常系テストの整備。

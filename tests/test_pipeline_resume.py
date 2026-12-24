@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from kaggle_agent.adapters.colab import ColabAdapter
+from kaggle_agent.adapters.humanize import FixedKRunResult
+from kaggle_agent.adapters.kaggle import KaggleAdapter
+from kaggle_agent.adapters.tracking import MLflowTracker
+from kaggle_agent.config import AppConfig
+from kaggle_agent.evaluation.contract import build_data_manifest, create_validation_contract
+from kaggle_agent.pipeline import (
+    reconcile_competition_state,
+    refresh_competition_status,
+    run_resume_segment,
+    stop_competition,
+)
+from kaggle_agent.prepare import initialize_competition
+from kaggle_agent.state import (
+    latest_experiment_statuses,
+    load_competition_metadata,
+    load_pipeline_state,
+    record_event,
+    save_pipeline_state,
+)
+
+
+def _init_with_data(tmp_path: Path, slug: str = "resume-demo") -> Path:
+    paths, _, _ = initialize_competition(
+        slug,
+        config=AppConfig(),
+        base_dir=tmp_path,
+        download_data=False,
+        fetch_metadata=False,
+    )
+    pd.DataFrame(
+        {"Id": [1, 2, 3, 4], "x": [1.0, 2.0, 3.0, 4.0], "y": [10.0, 20.0, 30.0, 40.0]}
+    ).to_csv(paths.data / "train.csv", index=False)
+    build_data_manifest(paths)
+    create_validation_contract(
+        paths,
+        task_type="regression",
+        target="y",
+        id_columns=["Id"],
+        metric="rmse",
+        n_splits=2,
+    )
+    return paths.root
+
+
+def test_reconcile_repairs_mlflow_marks_interrupted_and_cleans_orphan_vm(tmp_path: Path) -> None:
+    paths, _, _ = initialize_competition(
+        "rec-demo",
+        config=AppConfig(),
+        base_dir=tmp_path,
+        download_data=False,
+        fetch_metadata=False,
+    )
+    # exp-00001 committed in MLflow but events.jsonl crashed at EVALUATED
+    MLflowTracker(paths).log_evaluation(
+        experiment_id="exp-00001",
+        validation_version=1,
+        metric="rmse",
+        direction="minimize",
+        score=0.5,
+        fold_scores=[0.5, 0.5],
+        duration_seconds=1.0,
+        git_commit=None,
+    )
+    record_event(paths, "experiment.evaluated", experiment_id="exp-00001", status="EVALUATED")
+    # exp-00002 dangling at RUNNING with no MLflow run
+    record_event(paths, "experiment.running", experiment_id="exp-00002", status="RUNNING")
+
+    state = load_pipeline_state(paths)
+    state.owned_colab_session = "ka-orphan-vm"
+    state.next_experiment_seq = 1  # Intentionally stale
+    save_pipeline_state(paths, state)
+
+    stopped: list[str] = []
+
+    def fake_colab(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if argv[2] == "sessions":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="[ka-orphan-vm] m-s-1 | Hardware: CPU | Status: IDLE\n", stderr=""
+            )
+        if argv[2] == "stop":
+            stopped.append(argv[4])
+            return subprocess.CompletedProcess(argv, 0, stdout="terminated\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    report = reconcile_competition_state(paths, colab_adapter=ColabAdapter(runner=fake_colab))
+    assert report.repaired_committed == ["exp-00001"]
+    assert report.marked_interrupted == ["exp-00002"]
+    assert report.stopped_orphan_colab == "ka-orphan-vm"
+    assert stopped == ["ka-orphan-vm"]
+
+    statuses = latest_experiment_statuses(paths)
+    assert statuses["exp-00001"] == "COMMITTED"
+    assert statuses["exp-00002"] == "INTERRUPTED"
+    updated = load_pipeline_state(paths)
+    assert updated.next_experiment_seq == 2
+    assert updated.owned_colab_session is None
+
+
+def test_kaggle_leaderboard_with_next_page_token_and_refresh(tmp_path: Path) -> None:
+    paths, _, _ = initialize_competition(
+        "lb-demo",
+        config=AppConfig(),
+        base_dir=tmp_path,
+        download_data=False,
+        fetch_metadata=False,
+    )
+
+    def fake_kaggle(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if "list" in argv:
+            out = json.dumps(
+                [
+                    {
+                        "ref": "https://www.kaggle.com/competitions/lb-demo",
+                        "teamCount": 500,
+                        "userHasEntered": True,
+                        "userRank": 42,
+                        "deadline": "2030-01-01T00:00:00",
+                    }
+                ]
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+        if "submission-limits" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"numAllowedNow": 7}), stderr=""
+            )
+        if "leaderboard" in argv:
+            out = "Next Page Token = ABC\n" + json.dumps([{"teamName": "top1", "score": "0.10000"}])
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+        if "submissions" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="No submissions found\n", stderr="")
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    adapter = KaggleAdapter(runner=fake_kaggle)
+    assert adapter.submissions("lb-demo") == []
+    res = refresh_competition_status(paths, kaggle_adapter=adapter)
+    assert res["warnings"] == []
+    meta = load_competition_metadata(paths)
+    assert meta.user_rank == 42
+    assert meta.team_count == 500
+    assert meta.top_lb_score == "0.10000"
+    assert meta.num_allowed_submissions_now == 7
+
+
+def test_stop_and_resume_segment_uses_previous_state_without_redownload(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "resume-demo")
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "resume-demo")
+    MLflowTracker(paths).log_evaluation(
+        experiment_id="exp-00001",
+        validation_version=1,
+        metric="rmse",
+        direction="minimize",
+        score=1.23,
+        fold_scores=[1.2, 1.26],
+        duration_seconds=2.0,
+        git_commit=None,
+    )
+    state = load_pipeline_state(paths)
+    state.best_experiment_id = "exp-00001"
+    state.best_score = 1.23
+    state.best_metric = "rmse"
+    state.best_direction = "minimize"
+    state.next_experiment_seq = 2
+    save_pipeline_state(paths, state)
+
+    stop_competition(paths, reason="pc_shutdown")
+    assert load_pipeline_state(paths).phase == "PAUSED"
+
+    fc_dir = tmp_path / "flame-chase"
+    (fc_dir / "_fixed_interrupt").mkdir(parents=True)
+    (fc_dir / "_fixed_interrupt" / "evaluator.py").write_text("# stub\n", encoding="utf-8")
+
+    class StubHumanize:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def run_fixed_k(self, **kwargs: Any) -> FixedKRunResult:
+            self.prompts.append(kwargs["task_prompt"])
+            return FixedKRunResult(
+                exit_code=0,
+                status="complete",
+                accepted=1,
+                turns=1,
+                selected_submission_id="sub-00001",
+                models_seen=["gemini-4-hydrogen-low"],
+                sessions_seen=["sess-a"],
+                turn_rows=[],
+                review=None,
+            )
+
+    import unittest.mock as mock
+
+    stub_hmz = StubHumanize()
+    with mock.patch("kaggle_agent.pipeline.GateServer") as mock_gate:
+        mock_gate.return_value.__enter__.return_value = mock.MagicMock()
+        summary = run_resume_segment(
+            paths,
+            cfg=AppConfig(),
+            flame_chase_path=fc_dir,
+            eval_cmd_executable="kaggle-agent",
+            compute="local",
+            k=1,
+            duration_seconds=180,
+            review_reserve_seconds=80,
+            review_turn_seconds=45,
+            use_ai_strategy=False,
+            humanize_adapter=stub_hmz,  # type: ignore[arg-type]
+        )
+
+    assert summary.reconciliation.contract_verified is True
+    assert summary.hma_result.accepted == 1
+    assert "STATUS.md" in stub_hmz.prompts[0]
+    assert "exp-00001" in (paths.workspace / "STATUS.md").read_text(encoding="utf-8")
+    assert load_pipeline_state(paths).phase == "PAUSED"
+    assert load_pipeline_state(paths).last_stop_reason == "segment_completed"

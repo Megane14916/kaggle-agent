@@ -254,6 +254,10 @@ class CompetitionPaths:
         return self.state / "events.jsonl"
 
     @property
+    def latest_plan_file(self) -> Path:
+        return self.state / "latest_plan.json"
+
+    @property
     def lock_file(self) -> Path:
         return self.state / "competition.lock"
 
@@ -287,9 +291,14 @@ class CompetitionMetadata(BaseModel):
     team_count: int | None = None
     user_has_entered: bool | None = None
     user_rank: int | None = None
+    public_lb_score: str | None = None
+    top_lb_score: str | None = None
+    num_allowed_submissions_now: int | None = None
+    medal_eligible: bool | None = None
     files: list[dict[str, Any]] = Field(default_factory=list)
     pages: list[str] = Field(default_factory=list)
     fetched_at: str = Field(default_factory=utc_now_iso)
+    last_refreshed_at: str | None = None
 
 
 class PipelineState(BaseModel):
@@ -304,6 +313,8 @@ class PipelineState(BaseModel):
     best_score: float | None = None
     best_metric: str | None = None
     best_direction: Literal["minimize", "maximize"] | None = None
+    last_stop_reason: str | None = None
+    last_checkpoint_at: str | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
