@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 import uuid
 from dataclasses import dataclass
@@ -635,6 +636,18 @@ def _execute_hma_segment(
         uvx_executable=cfg.hma.hmz_executable,
         hmz_version=cfg.hma.hmz_version,
     )
+    # flame-chase native mode calls `workspace/.fixed-interrupt.mkdir(exist_ok=False)`,
+    # which crashes on segment 2+ if the previous segment's directory remains.
+    stale_fi = paths.workspace / ".fixed-interrupt"
+    if stale_fi.is_symlink():
+        stale_fi.unlink()
+    elif stale_fi.exists():
+        archive_dir = session_dir / "previous_fixed_interrupt"
+        if archive_dir.exists():
+            shutil.rmtree(archive_dir)
+        archive_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(stale_fi), str(archive_dir))
+
     with GateServer(flame_chase_path=flame_chase_path, gate_paths=gate_paths, port=port):
         result = hz.run_fixed_k(
             workspace=paths.workspace,

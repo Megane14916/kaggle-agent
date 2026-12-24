@@ -225,3 +225,65 @@ def test_stop_and_resume_segment_uses_previous_state_without_redownload(tmp_path
     assert "exp-00001" in (paths.workspace / "STATUS.md").read_text(encoding="utf-8")
     assert load_pipeline_state(paths).phase == "PAUSED"
     assert load_pipeline_state(paths).last_stop_reason == "segment_completed"
+
+
+def test_resume_archives_stale_fixed_interrupt_between_segments(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "multi-seg-fi")
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "multi-seg-fi")
+    stale_fi = paths.workspace / ".fixed-interrupt"
+    (stale_fi / "review").mkdir(parents=True)
+    (stale_fi / "review" / "ballot.json").write_text('{"old": true}', encoding="utf-8")
+
+    fc_dir = tmp_path / "flame-chase"
+    (fc_dir / "_fixed_interrupt").mkdir(parents=True)
+    (fc_dir / "_fixed_interrupt" / "evaluator.py").write_text("# stub\n", encoding="utf-8")
+
+    seen_exists_at_start: list[bool] = []
+
+    class StubHumanize:
+        def run_fixed_k(self, **kwargs: Any) -> FixedKRunResult:
+            # Simulate flame-chase native mode requiring .fixed-interrupt not to exist
+            seen_exists_at_start.append(stale_fi.exists())
+            assert not stale_fi.exists(), ".fixed-interrupt must be cleared before HMA starts"
+            stale_fi.mkdir(exist_ok=False)
+            (stale_fi / "submit.py").write_text("# seg\n", encoding="utf-8")
+            return FixedKRunResult(
+                exit_code=0,
+                status="complete",
+                accepted=1,
+                turns=1,
+                selected_submission_id="sub-00001",
+                models_seen=["gemini-4-hydrogen-low"],
+                sessions_seen=["sess-a"],
+                turn_rows=[],
+                review=None,
+            )
+
+    import unittest.mock as mock
+
+    cfg = AppConfig()
+    cfg.hma.segment_minutes = 2
+    with mock.patch("kaggle_agent.pipeline.GateServer") as mock_gate:
+        mock_gate.return_value.__enter__.return_value = mock.MagicMock()
+        summary = run_resume_segment(
+            paths,
+            cfg=cfg,
+            flame_chase_path=fc_dir,
+            eval_cmd_executable="kaggle-agent",
+            compute="local",
+            k=1,
+            duration_seconds=360,
+            review_reserve_seconds=30,
+            review_turn_seconds=20,
+            use_ai_strategy=False,
+            max_segments=2,
+            humanize_adapter=StubHumanize(),  # type: ignore[arg-type]
+        )
+
+    assert summary.segments_completed == 2
+    assert seen_exists_at_start == [False, False]
+    archives = list(paths.sessions.glob("hma-*/previous_fixed_interrupt"))
+    assert len(archives) == 2
+
