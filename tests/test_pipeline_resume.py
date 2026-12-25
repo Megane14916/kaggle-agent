@@ -364,3 +364,85 @@ def test_is_session_not_found_and_gate_reprovisions_dead_colab(tmp_path: Path) -
     assert gs.config["colab_session"] == new_name
     assert load_pipeline_state(paths).owned_colab_session == new_name
 
+
+def test_reconcile_excludes_lb_rejected_and_continues_after_incomplete(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "lb-reject-demo")
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "lb-reject-demo")
+    tracker = MLflowTracker(paths)
+    tracker.log_evaluation(
+        experiment_id="exp-00001",
+        validation_version=1,
+        metric="rmse",
+        direction="minimize",
+        score=0.50,
+        fold_scores=[0.49, 0.51],
+        duration_seconds=1.0,
+        git_commit=None,
+    )
+    tracker.log_evaluation(
+        experiment_id="exp-00002",
+        validation_version=1,
+        metric="rmse",
+        direction="minimize",
+        score=0.80,
+        fold_scores=[0.79, 0.81],
+        duration_seconds=1.0,
+        git_commit=None,
+    )
+    tracker.set_lb_rejected("exp-00001", rejected=True, reason="LB collapsed due to domain shift")
+
+    import pytest
+
+    report = reconcile_competition_state(paths, stop_orphan_colab=False)
+    assert report.rebuilt_best_experiment_id == "exp-00002"
+    assert load_pipeline_state(paths).best_score == pytest.approx(0.80)
+
+    fc_dir = tmp_path / "flame-chase"
+    (fc_dir / "_fixed_interrupt").mkdir(parents=True)
+    (fc_dir / "_fixed_interrupt" / "evaluator.py").write_text("# stub\n", encoding="utf-8")
+
+    class StubIncompleteThenComplete:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run_fixed_k(self, **kwargs: Any) -> FixedKRunResult:
+            self.calls += 1
+            return FixedKRunResult(
+                exit_code=0,
+                status="incomplete" if self.calls == 1 else "complete",
+                accepted=2,
+                turns=1,
+                selected_submission_id="sub-00001",
+                models_seen=["gemini-4-hydrogen-low"],
+                sessions_seen=["s1"],
+                turn_rows=[],
+                review=None,
+            )
+
+    import unittest.mock as mock
+
+    cfg = AppConfig()
+    cfg.hma.segment_minutes = 2
+    stub = StubIncompleteThenComplete()
+    with mock.patch("kaggle_agent.pipeline.GateServer") as mock_gate:
+        mock_gate.return_value.__enter__.return_value = mock.MagicMock()
+        summary = run_resume_segment(
+            paths,
+            cfg=cfg,
+            flame_chase_path=fc_dir,
+            eval_cmd_executable="kaggle-agent",
+            compute="local",
+            k=2,
+            duration_seconds=360,
+            review_reserve_seconds=30,
+            review_turn_seconds=20,
+            use_ai_strategy=False,
+            max_segments=2,
+            humanize_adapter=stub,  # type: ignore[arg-type]
+        )
+
+    assert summary.segments_completed == 2
+    assert stub.calls == 2
+

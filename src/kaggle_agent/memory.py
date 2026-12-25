@@ -136,8 +136,9 @@ def render_status_md(
         lines.append("")
 
     lines.extend(["## 上位実験（MLflow 正本・観測事実）", ""])
-    if top_runs:
-        for run in top_runs:
+    valid_top_runs = [run for run in top_runs if not getattr(run, "lb_rejected", False)]
+    if valid_top_runs:
+        for run in valid_top_runs:
             dur = f"{run.duration_seconds:.1f}s" if run.duration_seconds is not None else "unknown"
             sub = "testあり" if run.has_test_preds else "testなし"
             hyp = f" | 仮説: {run.hypothesis}" if run.hypothesis else ""

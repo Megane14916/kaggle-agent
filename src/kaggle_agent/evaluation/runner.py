@@ -420,6 +420,23 @@ class LocalEvaluator:
             diff_path = exp_dir / "git_diff.patch"
             diff_path.write_text(git_diff, encoding="utf-8")
 
+        script_text = script_path.read_text(encoding="utf-8", errors="ignore")
+        domain_warnings: list[str] = []
+        if (
+            "sort=False" in script_text
+            and "groupby(" in script_text
+            and ".to_numpy(" in script_text
+        ):
+            domain_warnings.append(
+                "row_order_hazard: groupby(..., sort=False) mixed with .to_numpy() detected; "
+                "use sort=True and explicit .map() to stay row-order invariant."
+            )
+            record_event(
+                self.paths,
+                "experiment.domain_warning",
+                experiment_id=exp_id,
+                details={"warnings": domain_warnings},
+            )
         record_event(
             self.paths,
             "experiment.queued",
@@ -436,6 +453,7 @@ class LocalEvaluator:
                 "hypothesis": hypothesis,
                 "change_summary": change_summary,
                 "bundled_file_count": len(bundled_files),
+                "domain_warnings": domain_warnings,
             },
         )
         started = time.monotonic()

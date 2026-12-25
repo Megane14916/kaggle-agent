@@ -192,11 +192,12 @@ def reconcile_competition_state(
         if state.next_experiment_seq <= max_seq:
             state.next_experiment_seq = max_seq + 1
 
+    eligible_runs = [r for r in version_runs if not r.lb_rejected]
     best_research: LoggedRun | None = None
     best_submittable: LoggedRun | None = None
-    if version_runs and active_direction is not None:
+    if eligible_runs and active_direction is not None:
         reverse = active_direction == "maximize"
-        sorted_runs = sorted(version_runs, key=lambda r: r.score, reverse=reverse)
+        sorted_runs = sorted(eligible_runs, key=lambda r: r.score, reverse=reverse)
         best_research = sorted_runs[0]
         state.best_experiment_id = best_research.experiment_id
         state.best_score = best_research.score
@@ -964,7 +965,13 @@ def run_resume_segment(
                 stag_count = 0
                 if paths.mlflow_db.is_file():
                     contract = load_validation_contract(paths)
-                    runs = MLflowTracker(paths).list_runs(validation_version=contract.version)
+                    runs = [
+                        r
+                        for r in MLflowTracker(paths).list_runs(
+                            validation_version=contract.version
+                        )
+                        if not r.lb_rejected
+                    ]
                     stagnated, stag_count = detect_stagnation(
                         runs,
                         direction=contract.direction,
@@ -1060,7 +1067,9 @@ def run_resume_segment(
                 )
                 if _check_stop():
                     break
-                if last_result.status != "complete":
+                if last_result.status != "complete" and not (
+                    last_result.status == "incomplete" and last_result.accepted > 0
+                ):
                     stop_reason = f"hma_{last_result.status}"
                     break
                 if seg_idx + 1 >= seg_limit:

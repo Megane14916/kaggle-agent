@@ -30,6 +30,7 @@ class LoggedRun:
     hypothesis: str | None = None
     change_summary: str | None = None
     fingerprint: str | None = None
+    lb_rejected: bool = False
 
 
 class MLflowTracker:
@@ -157,6 +158,7 @@ class MLflowTracker:
                     hypothesis=tags.get("kaggle_agent.hypothesis"),
                     change_summary=tags.get("kaggle_agent.change_summary"),
                     fingerprint=tags.get("kaggle_agent.fingerprint"),
+                    lb_rejected=tags.get("kaggle_agent.lb_rejected") == "true",
                 )
             )
         if direction is not None:
@@ -167,6 +169,18 @@ class MLflowTracker:
         if top is not None:
             return items[:top]
         return items
+
+    def set_lb_rejected(
+        self, experiment_id: str, *, rejected: bool = True, reason: str | None = None
+    ) -> str | None:
+        """Mark/unmark an experiment as rejected on Public LB so it is excluded from best."""
+        run_id = self.find_run_by_experiment_id(experiment_id)
+        if run_id is None:
+            return None
+        self.set_run_tag(run_id, "kaggle_agent.lb_rejected", "true" if rejected else "false")
+        if reason:
+            self.set_run_tag(run_id, "kaggle_agent.lb_rejected_reason", reason[:200])
+        return run_id
 
     def find_run_by_experiment_id(self, experiment_id: str) -> str | None:
         """Look up an existing MLflow run ID by logical experiment ID (for reconciliation)."""
