@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import gzip
 import hashlib
 import importlib.metadata
@@ -153,6 +154,37 @@ def _iter_source_files(source_dir: Path) -> list[tuple[str, Path]]:
             continue
         found.append((rel.as_posix(), file_path))
     return found
+
+
+def _script_depends_on_source_dir(script_path: Path, source_dir: Path | None) -> bool:
+    """Return True if script_path imports a module/package in source_dir (or dynamically)."""
+    if source_dir is None or not source_dir.is_dir():
+        return False
+    local_names = {
+        p.stem if p.is_file() else p.name
+        for p in source_dir.iterdir()
+        if (p.is_file() and p.suffix == ".py") or (p.is_dir() and not p.name.startswith("__"))
+    }
+    if not local_names:
+        return False
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in local_names or top == "importlib":
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                return True
+            if node.module:
+                top = node.module.split(".", 1)[0]
+                if top in local_names or top == "importlib":
+                    return True
+    return False
 
 
 def compute_experiment_fingerprint(
@@ -333,9 +365,18 @@ class LocalEvaluator:
             )
             script_sha = sha256_file(resolved_script)
             run_params = params or {}
+            fp_source_dir = (
+                source_dir.resolve()
+                if source_dir is not None and source_dir.is_dir()
+                else (
+                    resolved_src
+                    if _script_depends_on_source_dir(resolved_script, resolved_src)
+                    else None
+                )
+            )
             fingerprint = compute_experiment_fingerprint(
                 script_sha256=script_sha,
-                source_dir=resolved_src,
+                source_dir=fp_source_dir,
                 params=run_params,
                 contract=contract,
                 backend=backend_name,

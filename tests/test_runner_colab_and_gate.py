@@ -142,3 +142,77 @@ def test_colab_backend_reuses_runtime_and_skips_reupload(
 
     runs = MLflowTracker(paths).list_runs(direction="minimize")
     assert len(runs) == 2
+
+
+def test_self_contained_script_fingerprint_ignores_unrelated_src(tmp_path: Path) -> None:
+    from kaggle_agent.evaluation.runner import (
+        _script_depends_on_source_dir,
+        compute_experiment_fingerprint,
+    )
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "helper.py").write_text("X = 1\n", encoding="utf-8")
+
+    standalone = tmp_path / "standalone.py"
+    standalone.write_text("import math\nprint(math.sqrt(4))\n", encoding="utf-8")
+    dependent = tmp_path / "dependent.py"
+    dependent.write_text("import helper\nprint(helper.X)\n", encoding="utf-8")
+
+    assert not _script_depends_on_source_dir(standalone, src_dir)
+    assert _script_depends_on_source_dir(dependent, src_dir)
+
+    paths, _, _ = initialize_competition(
+        "fp-test",
+        config=AppConfig(),
+        base_dir=tmp_path,
+        download_data=False,
+        fetch_metadata=False,
+    )
+    (paths.data / "train.csv").write_text(
+        "Id,x,y\n1,0.1,1.0\n2,0.2,2.0\n3,0.3,3.0\n", encoding="utf-8"
+    )
+    build_data_manifest(paths)
+    contract = create_validation_contract(
+        paths, task_type="regression", target="y", id_columns=["Id"], metric="rmse", n_splits=3
+    )
+    sha = "a" * 64
+    fp1 = compute_experiment_fingerprint(
+        script_sha256=sha,
+        source_dir=src_dir if _script_depends_on_source_dir(standalone, src_dir) else None,
+        params={},
+        contract=contract,
+        backend="colab",
+    )
+    (src_dir / "unrelated_new.py").write_text("print('hi')\n", encoding="utf-8")
+    fp2 = compute_experiment_fingerprint(
+        script_sha256=sha,
+        source_dir=src_dir if _script_depends_on_source_dir(standalone, src_dir) else None,
+        params={},
+        contract=contract,
+        backend="colab",
+    )
+    assert fp1 == fp2
+
+
+def test_colab_download_retries_transient_503(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    from kaggle_agent.adapters.colab import ColabAdapter
+
+    calls = 0
+
+    def fake_runner(argv, *, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return subprocess.CompletedProcess(
+                argv, 1, "", "Download failed: 503 Server Error: Service Unavailable"
+            )
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    monkeypatch.setattr("kaggle_agent.adapters.colab.time.sleep", lambda _s: None)
+    adapter = ColabAdapter(runner=fake_runner)
+    adapter.download("ka-test-vm", "/remote/oof.csv", tmp_path / "oof.csv", timeout_seconds=30.0)
+    assert calls == 2
+

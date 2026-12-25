@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,10 +224,27 @@ class ColabAdapter:
     ) -> None:
         name = validate_session_name(session_name)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        effective = min(300.0, timeout_seconds) if timeout_seconds is not None else 300.0
-        if effective <= 0.0:
-            raise ColabCliError("No remaining time budget for Colab download.")
-        self._run(["download", "-s", name, remote_path, str(local_path)], timeout=effective)
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        for attempt in range(3):
+            remaining = deadline - time.monotonic() if deadline is not None else 300.0
+            effective = min(300.0, remaining)
+            if effective <= 0.0:
+                raise ColabCliError("No remaining time budget for Colab download.")
+            try:
+                self._run(["download", "-s", name, remote_path, str(local_path)], timeout=effective)
+                return
+            except ColabCliError as exc:
+                msg = str(exc)
+                transient = any(
+                    tok in msg
+                    for tok in ("502", "503", "504", "Service Unavailable", "Bad Gateway")
+                )
+                if not transient or attempt >= 2:
+                    raise
+                backoff = min(2.0 * (attempt + 1), max(0.0, remaining - 1.0))
+                if backoff <= 0.0:
+                    raise
+                time.sleep(backoff)
 
     def exec_python_file(
         self,
