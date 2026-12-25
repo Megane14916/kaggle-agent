@@ -532,6 +532,7 @@ class KaggleGateState:
                 hypothesis=hypothesis or f"gate-submitted:{script_name}",
                 change_summary=change_summary,
                 max_deadline_monotonic=max_deadline_monotonic,
+                display_script_name=script_name,
             )
         except DuplicateExperimentError as exc:
             self._record_feedback(
@@ -619,6 +620,7 @@ class KaggleGateState:
                             hypothesis=hypothesis or f"gate-submitted:{script_name}",
                             change_summary=change_summary,
                             max_deadline_monotonic=max_deadline_monotonic,
+                            display_script_name=script_name,
                         )
                 except Exception as retry_exc:
                     exc = retry_exc

@@ -39,6 +39,21 @@ def is_session_not_found_error(exc: BaseException) -> bool:
     return "session" in msg and "not found" in msg
 
 
+def strip_colab_banner(output: str) -> str:
+    """Remove noisy Colab CLI update-check banner lines so real tracebacks stay visible."""
+    kept: list[str] = []
+    for line in output.splitlines():
+        s = line.strip()
+        if (
+            s.startswith("[colab] A new version of Colab CLI")
+            or s.startswith("[colab] Run 'colab update'")
+            or "enable_update_check" in s
+        ):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 @dataclass(frozen=True)
 class ColabUsage:
     balance_cu: float | None
@@ -545,7 +560,9 @@ class ColabAdapter:
             wrapper_payload["timeout_seconds"] = exec_budget
             out = self.exec_python_file(session_name, run_script, timeout_seconds=exec_budget)
             if "FOLD_OK|" not in out:
-                raise ColabCliError(f"Remote fold {fold_idx} did not confirm success: {out[:500]}")
+                cleaned = strip_colab_banner(out)
+                detail = cleaned[-800:] if cleaned else out[-500:]
+                raise ColabCliError(f"Remote fold {fold_idx} did not confirm success: {detail}")
 
             self.download(
                 session_name, remote_valid_pred, local_valid_pred_out, timeout_seconds=_rem(300.0)

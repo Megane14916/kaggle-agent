@@ -178,9 +178,14 @@ def refresh_status_md(paths: CompetitionPaths, *, top_n: int = 10) -> str:
             direction = contract.direction
             version = contract.version
         tracker = MLflowTracker(paths)
-        top_runs = tracker.list_runs(direction=direction, top=top_n, validation_version=version)
         all_runs = tracker.list_runs(validation_version=version)
         recent_runs = all_runs[-5:] if all_runs else []
+        valid_runs = [run for run in all_runs if not getattr(run, "lb_rejected", False)]
+        if direction is not None:
+            valid_runs.sort(key=lambda r: r.score, reverse=(direction == "maximize"))
+        else:
+            valid_runs.sort(key=lambda r: r.experiment_id)
+        top_runs = valid_runs[:top_n]
 
     failed_events = [
         ev for ev in read_jsonl(paths.events_file) if ev.get("status") in {"FAILED", "INTERRUPTED"}

@@ -306,6 +306,7 @@ class LocalEvaluator:
         gate_route_path: Path | None = None,
         allow_duplicate: bool = False,
         max_deadline_monotonic: float | None = None,
+        display_script_name: str | None = None,
     ) -> EvaluationResult:
         resolved_script = script_path.resolve()
         if not resolved_script.is_file():
@@ -369,6 +370,7 @@ class LocalEvaluator:
                 change_summary=change_summary,
                 gate_route_path=gate_route_path,
                 max_deadline_monotonic=max_deadline_monotonic,
+                display_script_name=display_script_name,
             )
 
     def _execute_locked(
@@ -386,6 +388,7 @@ class LocalEvaluator:
         change_summary: str | None,
         gate_route_path: Path | None,
         max_deadline_monotonic: float | None,
+        display_script_name: str | None = None,
     ) -> EvaluationResult:
         metric_spec = get_metric(contract.metric)
         backend_name = "colab" if self.colab_adapter is not None else "local"
@@ -878,7 +881,9 @@ class LocalEvaluator:
             run_params = {
                 **params,
                 "backend": backend_name,
-                "script_name": script_path.name,
+                "script_name": (
+                    Path(display_script_name).name if display_script_name else script_path.name
+                ),
                 "script_sha256": script_sha,
                 "n_splits": contract.n_splits,
                 "cv_strategy": contract.cv_strategy,

@@ -446,3 +446,86 @@ def test_reconcile_excludes_lb_rejected_and_continues_after_incomplete(tmp_path:
     assert summary.segments_completed == 2
     assert stub.calls == 2
 
+
+def test_strip_colab_banner_keeps_traceback() -> None:
+    from kaggle_agent.adapters.colab import strip_colab_banner
+
+    raw = (
+        "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+        "[colab] Run 'colab update' to update.\n"
+        '[colab] To silence this check, set "enable_update_check": false in settings.json\n'
+        "Traceback (most recent call last):\n"
+        "RuntimeError: Remote fold failed (rc=1): ValueError: bad shape\n"
+    )
+    cleaned = strip_colab_banner(raw)
+    assert "A new version" not in cleaned
+    assert "enable_update_check" not in cleaned
+    assert "ValueError: bad shape" in cleaned
+
+
+def test_display_script_name_recorded_in_mlflow(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "script-name-demo")
+    from kaggle_agent.evaluation.runner import LocalEvaluator
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "script-name-demo")
+    tmp_script = tmp_path / "tmp_abc123.py"
+    tmp_script.write_text(
+        "import json, sys, pandas as pd\n"
+        "from pathlib import Path\n"
+        "spec = json.loads(Path(sys.argv[sys.argv.index('--fold-spec') + 1]).read_text())\n"
+        "va = pd.read_csv(spec['valid_features_path'])\n"
+        "out = va[spec['id_columns']].copy()\n"
+        "out[spec['prediction_column']] = 0.0\n"
+        "out.to_csv(spec['prediction_output_path'], index=False)\n"
+        "if spec.get('test_path') and spec.get('test_prediction_output_path'):\n"
+        "    te = pd.read_csv(spec['test_path'])\n"
+        "    ot = te[spec['id_columns']].copy()\n"
+        "    ot[spec['prediction_column']] = 0.0\n"
+        "    ot.to_csv(spec['test_prediction_output_path'], index=False)\n",
+        encoding="utf-8",
+    )
+    ev = LocalEvaluator(paths, allow_unisolated_eval=True, isolation_mode="none")
+    result = ev.run_experiment(tmp_script, display_script_name="exp111_real_model.py")
+    assert result.experiment_id == "exp-00001"
+    import sqlite3
+
+    with sqlite3.connect(str(paths.mlflow_db)) as conn:
+        row = conn.execute(
+            "SELECT value FROM params WHERE key='script_name' ORDER BY run_uuid DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None and row[0] == "exp111_real_model.py"
+
+
+def test_status_md_top_runs_excludes_lb_rejected_before_truncation(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "status-top-demo")
+    from kaggle_agent.adapters.tracking import MLflowTracker
+    from kaggle_agent.memory import refresh_status_md
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "status-top-demo")
+    tracker = MLflowTracker(paths)
+    for idx, score in enumerate([0.10, 0.20, 0.30], start=1):
+        exp_id = f"exp-{idx:05d}"
+        tracker.log_evaluation(
+            experiment_id=exp_id,
+            validation_version=1,
+            metric="rmse",
+            direction="minimize",
+            score=score,
+            fold_scores=[score],
+            duration_seconds=1.0,
+            git_commit=None,
+        )
+        if idx <= 2:
+            tracker.set_lb_rejected(exp_id, rejected=True, reason="lb drop")
+
+    content = refresh_status_md(paths, top_n=2)
+    assert "exp-00003" in content
+    assert "（完了済み実験なし）" not in content
+    top_section = content.split("## 最近の実験")[0]
+    assert "`exp-00001`: rmse=0.100000" not in top_section
+    assert "`exp-00002`: rmse=0.200000" not in top_section
+
+
+

@@ -55,6 +55,7 @@ class FakeColabAdapter:
         local_fold_train_csv: Path | None = None,
         local_fold_valid_features_csv: Path | None = None,
         local_env_out: Path | None = None,
+        aux_bundle_path: Path | None = None,
     ) -> None:
         self.fold_calls.append((session_name, fold_idx))
         # Verify validation target column is NEVER uploaded in per-fold valid_features.csv!
