@@ -631,7 +631,20 @@ def _execute_hma_segment(
         "Only valid, non-duplicate experiments count toward session handoff. "
         "Before finishing, record findings and next hypotheses in KNOWLEDGE.md."
     )
-    prompt = task_prompt.replace("{eval_cmd}", eval_cmd) if task_prompt else default_prompt
+    if task_prompt:
+        if "{eval_cmd}" in task_prompt:
+            prompt = task_prompt.replace("{eval_cmd}", eval_cmd)
+        else:
+            # Always preserve the trusted gate submission instructions even when
+            # an orchestrator supplies a custom Round directive via --task.
+            prompt = (
+                f"{default_prompt}\n\n"
+                "## Orchestrator Directive (MUST STILL USE THE GATE COMMAND ABOVE; "
+                "DO NOT invoke `colab` directly)\n"
+                f"{task_prompt}"
+            )
+    else:
+        prompt = default_prompt
 
     hz = humanize_adapter or HumanizeAdapter(
         flame_chase_path=flame_chase_path,

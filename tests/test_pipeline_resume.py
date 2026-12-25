@@ -528,4 +528,59 @@ def test_status_md_top_runs_excludes_lb_rejected_before_truncation(tmp_path: Pat
     assert "`exp-00002`: rmse=0.200000" not in top_section
 
 
+def test_task_prompt_without_placeholder_preserves_gate_eval_cmd(tmp_path: Path) -> None:
+    _init_with_data(tmp_path, "task-prompt-gate")
+    from kaggle_agent.state import CompetitionPaths
+
+    paths = CompetitionPaths.for_slug(tmp_path / "competitions", "task-prompt-gate")
+    fc_dir = tmp_path / "flame-chase"
+    (fc_dir / "_fixed_interrupt").mkdir(parents=True)
+    (fc_dir / "_fixed_interrupt" / "evaluator.py").write_text("# stub\n", encoding="utf-8")
+
+    captured_prompts: list[str] = []
+
+    class StubHumanize:
+        def run_fixed_k(self, **kwargs: Any) -> FixedKRunResult:
+            captured_prompts.append(str(kwargs.get("task_prompt", "")))
+            return FixedKRunResult(
+                exit_code=0,
+                status="complete",
+                accepted=1,
+                turns=1,
+                selected_submission_id="sub-00001",
+                models_seen=["gemini-4-hydrogen-low"],
+                sessions_seen=["sess-t"],
+                turn_rows=[],
+                review=None,
+            )
+
+    import unittest.mock as mock
+
+    cfg = AppConfig()
+    cfg.hma.segment_minutes = 2
+    with mock.patch("kaggle_agent.pipeline.GateServer") as mock_gate:
+        mock_gate.return_value.__enter__.return_value = mock.MagicMock()
+        run_resume_segment(
+            paths,
+            cfg=cfg,
+            flame_chase_path=fc_dir,
+            eval_cmd_executable="kaggle-agent",
+            compute="local",
+            k=1,
+            duration_seconds=240,
+            review_reserve_seconds=30,
+            review_turn_seconds=20,
+            use_ai_strategy=False,
+            max_segments=1,
+            task_prompt="Focus on ECG delta features.",
+            humanize_adapter=StubHumanize(),  # type: ignore[arg-type]
+        )
+
+    assert len(captured_prompts) == 1
+    assert "Focus on ECG delta features." in captured_prompts[0]
+    assert "evaluate" in captured_prompts[0]
+    assert "DO NOT invoke `colab` directly" in captured_prompts[0]
+
+
+
 
